@@ -1,0 +1,13 @@
+# Core application & configuration dependencies (Phase 1)
+streamlit>=1.40.0
+python-dotenv>=1.0.1
+requests>=2.31.0
+
+# PostgreSQL driver & pgvector adapter (Phase 4 & 5)
+psycopg[binary]>=3.2.0
+pgvector>=0.3.6
+
+# Document extraction & local CPU embeddings (Phase 5)
+PyMuPDF>=1.24.0
+sentence-transformers>=3.0.0
+numpy>=1.26.0

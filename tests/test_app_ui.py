@@ -1,0 +1,293 @@
+"""UI tests for Streamlit Authentication, Session Isolation, Document Management, and RAG Chat."""
+
+from __future__ import annotations
+
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+from src.database import DatabaseConnectionError
+from src.models.auth import AuthSession, UserProfile
+from src.models.document import DocumentRecord
+from src.models.rag import RagResponse, SourceCitation
+
+APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
+
+
+def _make_session(user_id: str, email: str, *, role: str = "user") -> AuthSession:
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    return AuthSession(
+        access_token=f"jwt-{user_id}",
+        refresh_token=f"ref-{user_id}",
+        expires_at=int(time.time()) + 3600,
+        user_id=user_id,
+        email=email,
+        profile=UserProfile(
+            id=user_id,
+            email=email,
+            full_name=email.split("@")[0].title(),
+            role=role,  # type: ignore[arg-type]
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+
+
+def _mock_auth_service(session_to_return: AuthSession | None = None) -> MagicMock:
+    auth = MagicMock()
+    auth.validate_session.side_effect = lambda sess, verify_remote=False: sess
+    if session_to_return is not None:
+        auth.sign_in.return_value = session_to_return
+    auth.admin_list_users.return_value = []
+    return auth
+
+
+def _mock_rag_service() -> MagicMock:
+    rag = MagicMock()
+    rag.llm_service.config.model_name = "qwen2.5:1.5b"
+    rag.retrieval_service.config.default_top_k = 3
+    rag.retrieval_service.config.default_similarity_threshold = 0.35
+    return rag
+
+
+class TestStreamlitAppUI(unittest.TestCase):
+    """Verify `app.py` auth gate, cross-user isolation, upload/list, and RAG chat UI."""
+
+    def setUp(self) -> None:
+        st.cache_resource.clear()
+
+    def test_unauthenticated_user_cannot_access_dashboard_or_chat(self) -> None:
+        mock_auth = _mock_auth_service()
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+        ):
+            at = AppTest.from_file(APP_PATH).run(timeout=15)
+
+        self.assertFalse(at.exception)
+        self.assertEqual([t.value for t in at.title], ["Mini Knowledge AI – RAG Assistant"])
+        self.assertEqual(len(at.chat_input), 0)
+        self.assertEqual(len(at.dataframe), 0)
+        self.assertGreaterEqual(len(at.text_input), 2)
+
+    def test_authenticated_user_renders_documents_and_no_admin_tab(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com", role="user")
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = [
+            DocumentRecord(
+                id="33333333-3333-3333-3333-333333333333",
+                file_name="sample.pdf",
+                file_type="pdf",
+                file_size=2048,
+                status="completed",
+                created_at=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+                chunk_count=4,
+            )
+        ]
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception, msg=f"Unexpected exception: {at.exception}")
+        self.assertEqual(len(at.dataframe), 1)
+        self.assertEqual(len(at.chat_input), 1)
+        mock_auth.admin_list_users.assert_not_called()
+
+    def test_app_handles_empty_documents_and_db_unavailable_gracefully(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com")
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = []
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception)
+        self.assertTrue(any("not uploaded any documents yet" in m.value for m in at.info))
+
+        # Database unavailable
+        st.cache_resource.clear()
+        mock_ingestion.list_user_documents.side_effect = DatabaseConnectionError("DB down")
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at2 = AppTest.from_file(APP_PATH)
+            at2.session_state["auth_session"] = session_a
+            at2.run(timeout=15)
+
+        self.assertFalse(at2.exception)
+        self.assertTrue(any("Unable to load ingested documents" in w.value for w in at2.warning))
+
+    def test_chat_submission_and_cross_user_cache_isolation(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com")
+        session_b = _make_session("user-b", "bob@example.com")
+        mock_auth = _mock_auth_service()
+
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        doc_a = DocumentRecord(
+            id="doc-a",
+            file_name="alice_manual.pdf",
+            file_type="pdf",
+            file_size=1024,
+            status="completed",
+            created_at=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+            chunk_count=2,
+        )
+        mock_ingestion.list_user_documents.side_effect = lambda sess, limit=50: (
+            [doc_a] if sess.user_id == "user-a" else []
+        )
+
+        mock_rag = _mock_rag_service()
+        mock_rag.answer_question.return_value = RagResponse(
+            query="How are embeddings stored?",
+            answer="Embeddings are stored in Supabase pgvector [S1].",
+            citations=[
+                SourceCitation(
+                    citation_id="S1",
+                    document_id="doc-a",
+                    file_name="alice_manual.pdf",
+                    chunk_index=0,
+                    page_number=1,
+                    page_numbers=[1],
+                    similarity=0.88,
+                    excerpt="Embeddings are stored in Supabase pgvector.",
+                )
+            ],
+            has_sufficient_context=True,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=1,
+            status="success",
+            retrieval_latency_ms=45.0,
+            llm_latency_ms=210.0,
+            total_latency_ms=260.0,
+        )
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=mock_rag),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.run(timeout=15)
+            at.chat_input[0].set_value("How are embeddings stored?").run(timeout=15)
+
+            chat_texts = [m.markdown[0].value for m in at.chat_message]
+            self.assertIn("Embeddings are stored in Supabase pgvector [S1].", chat_texts)
+
+            # Switch user in same browser session -> User A's chat & docs cache must be wiped!
+            at.session_state["auth_session"] = session_b
+            at.run(timeout=15)
+
+        self.assertEqual(len(at.chat_message), 0)
+        self.assertEqual(len(at.dataframe), 0)
+
+    def test_admin_user_sees_admin_panel(self) -> None:
+        admin_session = _make_session("admin-1", "admin@example.com", role="admin")
+        user_a = _make_session("user-a", "alice@example.com", role="user").profile
+        mock_auth = _mock_auth_service()
+        mock_auth.admin_list_users.return_value = [admin_session.profile, user_a]
+
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = []
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = admin_session
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception)
+        mock_auth.admin_list_users.assert_called_once()
+        self.assertEqual(len(at.dataframe), 1)
+
+    def test_ttl_triggers_remote_revalidation_and_clears_disabled_user_cache(self) -> None:
+        from src.services.auth_service import AccountDisabledError
+
+        session_a = _make_session("user-a", "alice@example.com")
+        mock_auth = _mock_auth_service()
+        mock_auth.validate_session.side_effect = AccountDisabledError(
+            "Your account has been disabled. Please contact an administrator."
+        )
+
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.session_state["auth_session_validated_at"] = 0.0
+            at.session_state["cached_documents"] = ["stale-doc"]
+            at.session_state["chat_messages"] = [{"role": "user", "content": "private"}]
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception)
+        mock_auth.validate_session.assert_called_once_with(session_a, verify_remote=True)
+        self.assertNotIn("auth_session", at.session_state)
+        self.assertNotIn("cached_documents", at.session_state)
+        self.assertNotIn("chat_messages", at.session_state)
+        self.assertEqual(len(at.chat_input), 0)
+
+    def test_unexpected_internal_errors_are_sanitized_in_ui(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com")
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.side_effect = RuntimeError("internal-secret-stack-token")
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception)
+        warnings = "\n".join(w.value for w in at.warning)
+        self.assertIn("unexpected internal error", warnings.lower())
+        self.assertNotIn("internal-secret-stack-token", warnings)
+
+
+if __name__ == "__main__":
+    unittest.main()

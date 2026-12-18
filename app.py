@@ -1,0 +1,743 @@
+"""Streamlit entry point for Mini Knowledge AI – Multi-User RAG Assistant."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+from src.config import ConfigurationError, load_resource_limits_config
+from src.exceptions import DatabaseError, format_safe_user_error
+from src.models.auth import AuthSession, UserProfile
+from src.models.document import DocumentRecord, IngestionResult
+from src.models.rag import OllamaHealthStatus, RagResponse
+from src.observability import collect_system_health, configure_logging
+from src.services.auth_service import (
+    AccountDisabledError,
+    AuthenticationError,
+    AuthorizationError,
+    AuthService,
+    SessionExpiredError,
+)
+from src.services.document_extractor import sanitize_filename
+from src.services.embedding_service import EmbeddingService
+from src.services.ingestion_service import IngestionService
+from src.services.llm_service import OllamaService
+from src.services.rag_service import RagService
+from src.services.retrieval_service import RetrievalService
+
+
+SESSION_REMOTE_VERIFY_TTL_SECONDS = 60.0
+configure_logging()
+logger = logging.getLogger(__name__)
+
+
+def _format_file_size(num_bytes: int | None) -> str:
+    """Format byte count into human-readable B, KB, or MB text."""
+    if num_bytes is None:
+        return "Unknown"
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+@st.cache_resource
+def get_shared_embedding_service() -> EmbeddingService:
+    """Create and cache a single stateless EmbeddingService shared across users."""
+    return EmbeddingService()
+
+
+@st.cache_resource
+def get_auth_service() -> AuthService:
+    """Create and cache a stateless AuthService (no user tokens stored on instance)."""
+    return AuthService()
+
+
+@st.cache_resource
+def get_ingestion_service() -> IngestionService:
+    """Create and cache a stateless IngestionService with validated resource limits."""
+    limits = load_resource_limits_config(load_env=True)
+    return IngestionService(
+        embedding_service=get_shared_embedding_service(),
+        auth_service=get_auth_service(),
+        resource_limits=limits,
+    )
+
+
+@st.cache_resource
+def get_rag_service() -> RagService:
+    """Create and cache a stateless RagService reusing the shared EmbeddingService."""
+    embedding_service = get_shared_embedding_service()
+    auth_service = get_auth_service()
+    retrieval_service = RetrievalService(
+        embedding_service=embedding_service,
+        auth_service=auth_service,
+    )
+    llm_service = OllamaService()
+    return RagService(
+        retrieval_service=retrieval_service,
+        llm_service=llm_service,
+        auth_service=auth_service,
+    )
+
+
+def _reset_user_session_data(*, clear_auth: bool = False) -> None:
+    """Clear all user-scoped session state so data can never leak across users."""
+    keys_to_clear = [
+        "chat_messages",
+        "cached_documents",
+        "cached_documents_owner_id",
+        "cached_documents_error",
+        "last_upload_signature",
+        "last_ingestion_result",
+        "session_owner_user_id",
+    ]
+    if clear_auth:
+        keys_to_clear.extend(["auth_session", "auth_session_validated_at"])
+    for key in keys_to_clear:
+        st.session_state.pop(key, None)
+
+
+def _should_verify_session_remotely(session: AuthSession) -> bool:
+    """Return True when remote session verification TTL has elapsed or session expired."""
+    if session.is_expired():
+        return True
+    last_checked = st.session_state.get("auth_session_validated_at")
+    if not isinstance(last_checked, (int, float)):
+        return True
+    return (time.monotonic() - float(last_checked)) >= SESSION_REMOTE_VERIFY_TTL_SECONDS
+
+
+def _ensure_session_isolation(session: AuthSession) -> None:
+    """Ensure switching users within the same browser wipes prior user state."""
+    prev_owner = st.session_state.get("session_owner_user_id")
+    if prev_owner != session.user_id:
+        _reset_user_session_data(clear_auth=False)
+        st.session_state["session_owner_user_id"] = session.user_id
+
+
+def _load_documents_cached(
+    service: IngestionService,
+    session: AuthSession,
+    *,
+    force_refresh: bool = False,
+) -> tuple[list[DocumentRecord], str | None]:
+    """Load only the authenticated user's documents, keyed strictly by user_id."""
+    cache_owner = st.session_state.get("cached_documents_owner_id")
+    if (
+        not force_refresh
+        and cache_owner == session.user_id
+        and "cached_documents" in st.session_state
+    ):
+        return st.session_state["cached_documents"], st.session_state.get("cached_documents_error")
+
+    try:
+        docs = service.list_user_documents(session, limit=50)
+        st.session_state["cached_documents"] = docs
+        st.session_state["cached_documents_owner_id"] = session.user_id
+        st.session_state["cached_documents_error"] = None
+        return docs, None
+    except (AuthenticationError, AccountDisabledError) as exc:
+        _reset_user_session_data(clear_auth=True)
+        st.session_state["auth_notice"] = str(exc)
+        return [], str(exc)
+    except (ConfigurationError, DatabaseError) as exc:
+        err = f"Unable to load ingested documents: {format_safe_user_error(exc, default_message='Database request failed.')}"
+        st.session_state["cached_documents"] = []
+        st.session_state["cached_documents_owner_id"] = session.user_id
+        st.session_state["cached_documents_error"] = err
+        return [], err
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unexpected error loading documents (%s).", type(exc).__name__)
+        err = "Unable to load ingested documents due to an unexpected internal error."
+        st.session_state["cached_documents"] = []
+        st.session_state["cached_documents_owner_id"] = session.user_id
+        st.session_state["cached_documents_error"] = err
+        return [], err
+
+
+def _render_auth_screen(auth_service: AuthService) -> None:
+    """Render Sign In, Sign Up, and Reset Password tabs for unauthenticated visitors."""
+    if st.session_state.get("auth_notice"):
+        st.warning(st.session_state.pop("auth_notice"))
+
+    signin_tab, signup_tab, reset_tab = st.tabs(["Sign In", "Sign Up", "Reset Password"])
+
+    with signin_tab:
+        with st.form("signin_form", clear_on_submit=False):
+            email = st.text_input("Email", key="signin_email")
+            password = st.text_input("Password", type="password", key="signin_password")
+            submitted = st.form_submit_button("Sign In", type="primary")
+
+        if submitted:
+            with st.spinner("Signing in..."):
+                try:
+                    session = auth_service.sign_in(email, password)
+                except (AuthenticationError, AccountDisabledError, ConfigurationError) as exc:
+                    st.error(str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Unexpected sign-in error (%s).", type(exc).__name__)
+                    st.error("Unable to sign in right now. Please verify your configuration and try again.")
+                else:
+                    _reset_user_session_data(clear_auth=True)
+                    st.session_state["auth_session"] = session
+                    st.session_state["session_owner_user_id"] = session.user_id
+                    st.session_state["auth_session_validated_at"] = time.monotonic()
+                    st.rerun()
+
+    with signup_tab:
+        with st.form("signup_form", clear_on_submit=False):
+            full_name = st.text_input("Full Name", key="signup_full_name")
+            reg_email = st.text_input("Email", key="signup_email")
+            reg_password = st.text_input("Password (min 6 chars)", type="password", key="signup_password")
+            reg_confirm = st.text_input("Confirm Password", type="password", key="signup_confirm")
+            reg_submitted = st.form_submit_button("Create Account", type="primary")
+
+        if reg_submitted:
+            if reg_password != reg_confirm:
+                st.error("Passwords do not match.")
+            else:
+                with st.spinner("Creating account..."):
+                    try:
+                        session, message = auth_service.sign_up(
+                            reg_email,
+                            reg_password,
+                            full_name=full_name,
+                        )
+                    except (AuthenticationError, AccountDisabledError, ConfigurationError) as exc:
+                        st.error(str(exc))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Unexpected sign-up error (%s).", type(exc).__name__)
+                        st.error("Unable to create account right now. Please try again.")
+                    else:
+                        if session is not None:
+                            _reset_user_session_data(clear_auth=True)
+                            st.session_state["auth_session"] = session
+                            st.session_state["session_owner_user_id"] = session.user_id
+                            st.session_state["auth_session_validated_at"] = time.monotonic()
+                            st.rerun()
+                        else:
+                            st.success(message)
+
+    with reset_tab:
+        with st.form("reset_form", clear_on_submit=False):
+            reset_email = st.text_input("Account Email", key="reset_email")
+            reset_submitted = st.form_submit_button("Send Password Reset Link")
+
+        if reset_submitted:
+            with st.spinner("Requesting password reset..."):
+                try:
+                    msg = auth_service.request_password_reset(reset_email)
+                except (AuthenticationError, ConfigurationError) as exc:
+                    st.error(str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Unexpected password reset error (%s).", type(exc).__name__)
+                    st.error("Unable to request password reset right now. Please try again.")
+                else:
+                    st.success(msg)
+
+
+def _render_ingestion_summary(result: IngestionResult) -> None:
+    """Display structured summary metrics for the most recent ingestion attempt."""
+    st.subheader("Document Processing Summary")
+
+    if result.status == "completed":
+        if result.is_duplicate:
+            st.info(
+                f"'{result.file_name}' was already ingested previously; duplicate write skipped."
+            )
+        else:
+            st.success(f"Successfully ingested '{result.file_name}' into your private workspace.")
+    else:
+        st.error(result.error_message or "Document ingestion failed.")
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Pages Extracted", result.page_count)
+    col2.metric("Chunks Generated", result.chunk_count)
+    col3.metric("Embedding Dim", result.embedding_dimension)
+    col4.metric("Status", result.status.capitalize())
+
+    st.caption(
+        f"File: `{result.file_name}` | "
+        f"Document ID: `{result.document_id or 'N/A'}` | "
+        f"Duration: `{result.duration_seconds:.2f}s`"
+    )
+
+
+def _render_ingested_documents(
+    service: IngestionService,
+    session: AuthSession,
+) -> list[DocumentRecord]:
+    """Render and manage only the authenticated user's documents."""
+    header_col, action_col = st.columns([4, 1])
+    header_col.subheader("Your Documents")
+    refresh_clicked = action_col.button("Refresh", key="refresh_documents_btn")
+
+    documents, load_error = _load_documents_cached(
+        service,
+        session,
+        force_refresh=refresh_clicked,
+    )
+    if load_error:
+        st.warning(load_error)
+        return []
+
+    if not documents:
+        st.info("You have not uploaded any documents yet.")
+        return []
+
+    rows = [
+        {
+            "Document Name": doc.file_name,
+            "Type": doc.file_type.upper(),
+            "Size": _format_file_size(doc.file_size),
+            "Chunks": doc.chunk_count,
+            "Status": doc.status,
+            "Created At": doc.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+            "Document ID": doc.id,
+        }
+        for doc in documents
+    ]
+    st.dataframe(rows, width="stretch", hide_index=True)
+
+    with st.expander("Delete a Document"):
+        doc_options = {f"{d.file_name} ({d.id[:8]})": d.id for d in documents}
+        selected_label = st.selectbox(
+            "Select document to delete",
+            options=list(doc_options.keys()),
+            key="delete_doc_select",
+        )
+        if st.button("Delete Selected Document", key="delete_doc_btn"):
+            target_id = doc_options[selected_label]
+            try:
+                deleted = service.delete_user_document(session, target_id)
+            except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
+                if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
+                    _reset_user_session_data(clear_auth=True)
+                    st.session_state["auth_notice"] = str(exc)
+                    st.rerun()
+                st.error(str(exc))
+            except DatabaseError as exc:
+                st.error(format_safe_user_error(exc, default_message="Unable to delete document."))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Unexpected document delete error (%s).", type(exc).__name__)
+                st.error("Unable to delete document due to an unexpected internal error.")
+            else:
+                if deleted:
+                    st.success("Document deleted.")
+                    _load_documents_cached(service, session, force_refresh=True)
+                    st.rerun()
+                else:
+                    st.warning("Document not found or already deleted.")
+
+    return documents
+
+
+def _render_citations(citations: list[dict[str, Any]]) -> None:
+    """Render verified source citations under an assistant response."""
+    if not citations:
+        return
+
+    with st.expander(f"Sources ({len(citations)})", expanded=True):
+        for cite in citations:
+            st.markdown(
+                f"**[{cite['citation_id']}] {cite['label']}** — "
+                f"Similarity: `{cite['similarity']:.2f}`"
+            )
+            st.caption(cite["excerpt"])
+
+
+def _render_sidebar(
+    auth_service: AuthService,
+    rag_service: RagService,
+    session: AuthSession,
+) -> None:
+    """Render authenticated user info, sign-out control, and local model status."""
+    role = session.profile.role if session.profile else "user"
+    display_name = session.profile.full_name if session.profile and session.profile.full_name else session.email
+
+    with st.sidebar:
+        st.header("Account")
+        st.write(f"**User:** `{display_name}`")
+        st.caption(f"Email: `{session.email}` | Role: `{role}`")
+
+        if st.button("Sign Out", key="sign_out_btn"):
+            auth_service.sign_out(session)
+            _reset_user_session_data(clear_auth=True)
+            st.rerun()
+
+        st.divider()
+        st.header("System Status")
+        st.caption("Embeddings: `all-MiniLM-L6-v2` (Local CPU, 384-d)")
+        st.caption(f"LLM Model: `{rag_service.llm_service.config.model_name}` (Ollama)")
+        st.caption(
+            f"Retrieval: Top-{rag_service.retrieval_service.config.default_top_k} | "
+            f"Min Similarity {rag_service.retrieval_service.config.default_similarity_threshold:.2f}"
+        )
+
+        if st.button("Check Ollama Status", key="check_ollama_btn"):
+            st.session_state["ollama_health"] = rag_service.llm_service.check_health()
+
+        if st.button("Check Full System Health", key="check_full_health_btn"):
+            st.session_state["system_health_report"] = collect_system_health(
+                llm_service=rag_service.llm_service,
+                embedding_service=rag_service.retrieval_service.embedding_service,
+                check_supabase_auth=True,
+            )
+
+        sys_report = st.session_state.get("system_health_report")
+        if sys_report is not None:
+            for comp in sys_report.components:
+                icon = "✅" if comp.healthy else "⚠️"
+                st.caption(f"{icon} `{comp.name}`: {comp.detail}")
+
+        health: OllamaHealthStatus | None = st.session_state.get("ollama_health")
+        if health is not None:
+            if health.available and health.model_installed:
+                st.success(f"Ollama ready (`{health.configured_model}`)")
+            elif health.available:
+                st.warning(health.error_message or "Configured Ollama model is not installed.")
+            else:
+                st.error(health.error_message or "Ollama service is unavailable.")
+
+        st.divider()
+        if st.button("Clear Chat History", key="clear_chat_btn"):
+            st.session_state["chat_messages"] = []
+
+
+def _render_chat_tab(
+    rag_service: RagService,
+    session: AuthSession,
+    has_documents: bool,
+) -> None:
+    """Render the user-isolated grounded RAG Q&A chat interface."""
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = []
+
+    messages: list[dict[str, Any]] = st.session_state["chat_messages"]
+
+    if not has_documents:
+        st.info(
+            "No ingested documents detected in your account yet. Upload a PDF or TXT document in the "
+            "**Upload & Manage Documents** tab first, then ask questions here."
+        )
+    elif not messages:
+        st.info(
+            "Ask a question about your uploaded documents. Answers are grounded strictly "
+            "in your retrieved document chunks and include verified source citations."
+        )
+
+    for msg in messages:
+        with st.chat_message(msg["role"]):
+            if msg["role"] == "assistant" and msg.get("status") == "error":
+                st.error(msg["content"])
+            else:
+                st.markdown(msg["content"])
+
+            if msg["role"] == "assistant":
+                _render_citations(msg.get("citations", []))
+                if msg.get("metrics"):
+                    st.caption(msg["metrics"])
+
+    user_query = st.chat_input("Ask a question about your uploaded documents...")
+    if user_query is None:
+        return
+
+    cleaned_query = user_query.strip()
+    if not cleaned_query:
+        st.warning("Please enter a non-empty question.")
+        return
+
+    messages.append({"role": "user", "content": cleaned_query})
+    with st.chat_message("user"):
+        st.markdown(cleaned_query)
+
+    with st.chat_message("assistant"):
+        with st.spinner("Retrieving relevant context and generating grounded answer..."):
+            response: RagResponse = rag_service.answer_question(
+                cleaned_query,
+                auth_session=session,
+            )
+
+        if response.status == "error":
+            lowered_err = response.answer.lower()
+            if any(
+                marker in lowered_err
+                for marker in ("account has been disabled", "session has expired", "please sign in")
+            ):
+                _reset_user_session_data(clear_auth=True)
+                st.session_state["auth_notice"] = response.answer
+                st.rerun()
+            st.error(response.answer)
+        else:
+            st.markdown(response.answer)
+
+        serialized_citations = [
+            {
+                "citation_id": c.citation_id,
+                "label": c.format_label(),
+                "similarity": c.similarity,
+                "excerpt": c.excerpt,
+            }
+            for c in response.citations
+        ]
+        _render_citations(serialized_citations)
+
+        metrics_text = (
+            f"Retrieval: `{response.retrieval_latency_ms:.0f} ms` | "
+            f"LLM: `{response.llm_latency_ms:.0f} ms` | "
+            f"Total: `{response.total_latency_ms:.0f} ms` | "
+            f"Model: `{response.model_name}`"
+        )
+        st.caption(metrics_text)
+
+    messages.append(
+        {
+            "role": "assistant",
+            "content": response.answer,
+            "status": response.status,
+            "citations": serialized_citations,
+            "metrics": metrics_text,
+        }
+    )
+
+
+def _render_upload_tab(
+    ingestion_service: IngestionService,
+    session: AuthSession,
+) -> list[DocumentRecord]:
+    """Render document upload, processing summary, and user document list."""
+    max_mb = ingestion_service.max_file_size_bytes / (1024 * 1024)
+
+    uploaded_file = st.file_uploader(
+        "Upload a document (PDF or TXT)",
+        type=["pdf", "txt"],
+        help=f"Maximum supported file size: {max_mb:.0f} MB.",
+    )
+
+    if uploaded_file is not None:
+        reported_size = int(getattr(uploaded_file, "size", 0) or 0)
+        try:
+            display_name = sanitize_filename(uploaded_file.name)
+        except Exception:  # noqa: BLE001
+            display_name = "uploaded_document"
+        ext = Path(display_name).suffix.lstrip(".").upper() or "UNKNOWN"
+
+        with st.container(border=True):
+            st.markdown("**File Preview**")
+            p1, p2, p3 = st.columns(3)
+            p1.write(f"**Name:** `{display_name}`")
+            p2.write(f"**Type:** `{ext}`")
+            p3.write(f"**Size:** `{_format_file_size(reported_size)}`")
+
+        oversized_preview = reported_size > ingestion_service.max_file_size_bytes
+        if oversized_preview:
+            st.error(
+                f"File exceeds the maximum allowed upload size of {max_mb:.1f} MB."
+            )
+
+        allow_duplicate = st.checkbox(
+            "Allow re-ingestion if this file already exists",
+            value=False,
+        )
+
+        if st.button("Upload and Process Document", type="primary", disabled=oversized_preview):
+            raw_bytes = uploaded_file.getvalue()
+            file_hash = hashlib.sha256(raw_bytes).hexdigest()
+            upload_signature = f"{session.user_id}:{display_name}:{len(raw_bytes)}:{file_hash}"
+            already_processed = (
+                st.session_state.get("last_upload_signature") == upload_signature
+                and st.session_state.get("last_ingestion_result") is not None
+                and st.session_state["last_ingestion_result"].status == "completed"
+                and not allow_duplicate
+            )
+
+            if already_processed:
+                st.info(
+                    "This file was already processed in the current session. "
+                    "Enable 'Allow re-ingestion' to process it again."
+                )
+            else:
+                with st.spinner("Extracting, chunking, embedding, and storing document..."):
+                    try:
+                        result = ingestion_service.ingest_document(
+                            uploaded_file.name,
+                            raw_bytes,
+                            auth_session=session,
+                            allow_duplicate=allow_duplicate,
+                        )
+                    except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
+                        if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
+                            _reset_user_session_data(clear_auth=True)
+                            st.session_state["auth_notice"] = str(exc)
+                            st.rerun()
+                        st.error(str(exc))
+                        return []
+                st.session_state["last_upload_signature"] = upload_signature
+                st.session_state["last_ingestion_result"] = result
+                _load_documents_cached(ingestion_service, session, force_refresh=True)
+
+    last_result: IngestionResult | None = st.session_state.get("last_ingestion_result")
+    if last_result is not None:
+        _render_ingestion_summary(last_result)
+
+    st.divider()
+    return _render_ingested_documents(ingestion_service, session)
+
+
+def _render_admin_tab(auth_service: AuthService, session: AuthSession) -> None:
+    """Render admin-only user management view (no access to other users' documents)."""
+    st.subheader("User Management (Admin)")
+    st.caption(
+        "Administrators can view user status and disable/reactivate accounts. "
+        "Private document contents of other users are not exposed here."
+    )
+
+    try:
+        users: list[UserProfile] = auth_service.admin_list_users(session)
+    except (AuthenticationError, AuthorizationError, AccountDisabledError, ConfigurationError) as exc:
+        if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
+            _reset_user_session_data(clear_auth=True)
+            st.session_state["auth_notice"] = str(exc)
+            st.rerun()
+        st.error(str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unexpected admin user list error (%s).", type(exc).__name__)
+        st.error("Unable to load user directory due to an unexpected internal error.")
+        return
+
+    rows = [
+        {
+            "Email": u.email,
+            "Full Name": u.full_name or "-",
+            "Role": u.role,
+            "Active": u.is_active,
+            "Created": u.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+            "User ID": u.id,
+        }
+        for u in users
+    ]
+    st.dataframe(rows, width="stretch", hide_index=True)
+
+    other_users = [u for u in users if u.id != session.user_id]
+    if not other_users:
+        st.info("No other user accounts exist yet.")
+        return
+
+    options = {
+        f"{u.email} ({'Active' if u.is_active else 'Disabled'}, role={u.role})": u
+        for u in other_users
+    }
+    selected_label = st.selectbox(
+        "Select user to enable or disable",
+        options=list(options.keys()),
+        key="admin_user_select",
+    )
+    target = options[selected_label]
+    action_label = "Disable Account" if target.is_active else "Reactivate Account"
+    if st.button(action_label, key="admin_toggle_active_btn"):
+        try:
+            updated = auth_service.admin_set_user_active(
+                session,
+                target.id,
+                not target.is_active,
+            )
+        except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
+            if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
+                _reset_user_session_data(clear_auth=True)
+                st.session_state["auth_notice"] = str(exc)
+                st.rerun()
+            st.error(str(exc))
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            status_word = "reactivated" if updated.is_active else "disabled"
+            st.success(f"Account `{updated.email}` {status_word}.")
+            st.rerun()
+
+
+def main() -> None:
+    """Render the Mini Knowledge AI Multi-User RAG Assistant."""
+    st.set_page_config(
+        page_title="Mini Knowledge AI – RAG Assistant",
+        page_icon="📚",
+        layout="centered",
+    )
+
+    st.title("Mini Knowledge AI – RAG Assistant")
+    st.markdown(
+        "Private multi-user knowledge assistant powered by Supabase Auth + RLS, "
+        "`all-MiniLM-L6-v2` CPU embeddings, `pgvector`, and local Ollama inference."
+    )
+
+    auth_service = get_auth_service()
+    raw_session: AuthSession | None = st.session_state.get("auth_session")
+
+    if raw_session is None:
+        _render_auth_screen(auth_service)
+        return
+
+    verify_remote = _should_verify_session_remotely(raw_session)
+    try:
+        active_session = auth_service.validate_session(raw_session, verify_remote=verify_remote)
+        st.session_state["auth_session"] = active_session
+        if verify_remote:
+            st.session_state["auth_session_validated_at"] = time.monotonic()
+    except (SessionExpiredError, AuthenticationError, AccountDisabledError) as exc:
+        _reset_user_session_data(clear_auth=True)
+        st.session_state["auth_notice"] = str(exc)
+        _render_auth_screen(auth_service)
+        return
+
+    _ensure_session_isolation(active_session)
+
+    try:
+        ingestion_service = get_ingestion_service()
+    except ConfigurationError as exc:
+        st.error(f"Application resource configuration error: {exc}")
+        return
+    rag_service = get_rag_service()
+
+    _render_sidebar(auth_service, rag_service, active_session)
+
+    documents, _ = _load_documents_cached(
+        ingestion_service,
+        active_session,
+        force_refresh=False,
+    )
+
+    is_admin = (
+        active_session.profile is not None
+        and active_session.profile.role == "admin"
+        and active_session.profile.is_active
+    )
+
+    if is_admin:
+        chat_tab, upload_tab, admin_tab = st.tabs(
+            ["Ask Questions", "Upload & Manage Documents", "Admin Panel"]
+        )
+        with admin_tab:
+            _render_admin_tab(auth_service, active_session)
+    else:
+        chat_tab, upload_tab = st.tabs(["Ask Questions", "Upload & Manage Documents"])
+
+    with upload_tab:
+        documents = _render_upload_tab(ingestion_service, active_session)
+
+    with chat_tab:
+        _render_chat_tab(
+            rag_service,
+            active_session,
+            has_documents=len(documents) > 0,
+        )
+
+
+if __name__ == "__main__":
+    main()
