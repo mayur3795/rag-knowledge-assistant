@@ -468,6 +468,57 @@ class TestStreamlitAppUI(unittest.TestCase):
         self.assertNotIn(session_a.access_token, emitted_js)
         self.assertNotIn(session_a.refresh_token, emitted_js)
 
+    def test_multiple_file_upload_batch_summary_and_delete_cleanup(self) -> None:
+        from src.models.document import IngestionResult
+
+        session_a = _make_session("user-a", "alice@example.com")
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = []
+        r1 = IngestionResult(
+            document_id="doc-1",
+            file_name="a.txt",
+            file_type="txt",
+            file_size=10,
+            page_count=1,
+            chunk_count=1,
+            embedding_dimension=384,
+            status="completed",
+            duration_seconds=0.1,
+        )
+        r2 = IngestionResult(
+            document_id="doc-2",
+            file_name="b.pdf",
+            file_type="pdf",
+            file_size=20,
+            page_count=2,
+            chunk_count=3,
+            embedding_dimension=384,
+            status="completed",
+            duration_seconds=0.2,
+            is_duplicate=True,
+        )
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.session_state["session_owner_user_id"] = "user-a"
+            at.session_state["last_batch_results"] = [r1, r2]
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception)
+        self.assertTrue(any("Batch Upload Summary" in s.value for s in at.subheader))
+        metric_map = {m.label: m.value for m in at.metric}
+        self.assertEqual(metric_map["Ingested"], "1")
+        self.assertEqual(metric_map["Duplicates Skipped"], "1")
+        self.assertEqual(metric_map["Failed"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

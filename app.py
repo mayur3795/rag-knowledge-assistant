@@ -42,6 +42,7 @@ SESSION_REMOTE_VERIFY_TTL_SECONDS = 60.0
 SESSION_COOKIE_NAME = "mka_sid"
 SESSION_COOKIE_TTL_SECONDS = 86400  # 24 hours
 SESSION_STORE_MAX_ENTRIES = 500
+MAX_FILES_PER_BATCH = 10
 _ALLOWED_STREAMLIT_SECRET_KEYS: tuple[str, ...] = (
     "APP_ENV",
     "LOG_LEVEL",
@@ -384,7 +385,10 @@ def _reset_user_session_data(*, clear_auth: bool = False) -> None:
         "cached_documents_owner_id",
         "cached_documents_error",
         "last_upload_signature",
+        "last_upload_signatures",
         "last_ingestion_result",
+        "last_batch_results",
+        "uploader_nonce",
         "doc_action_notice",
         "session_owner_user_id",
     ]
@@ -658,9 +662,17 @@ def _render_ingested_documents(
                     last_res: IngestionResult | None = st.session_state.get("last_ingestion_result")
                     if last_res is not None and last_res.document_id == target_id:
                         st.session_state.pop("last_ingestion_result", None)
-                        st.session_state.pop("last_upload_signature", None)
-                    else:
-                        st.session_state.pop("last_upload_signature", None)
+                    st.session_state.pop("last_upload_signature", None)
+                    sig_map = st.session_state.get("last_upload_signatures")
+                    if isinstance(sig_map, dict):
+                        stale_keys = [k for k, res in sig_map.items() if res.document_id == target_id]
+                        for k in stale_keys:
+                            sig_map.pop(k, None)
+                    batch_res = st.session_state.get("last_batch_results")
+                    if isinstance(batch_res, list):
+                        st.session_state["last_batch_results"] = [
+                            r for r in batch_res if r.document_id != target_id
+                        ]
                     st.session_state["doc_action_notice"] = "Document deleted."
                     _load_documents_cached(service, session, force_refresh=True)
                     st.rerun()
@@ -876,81 +888,155 @@ def _render_upload_tab(
     ingestion_service: IngestionService,
     session: AuthSession,
 ) -> list[DocumentRecord]:
-    """Render document upload, processing summary, and user document list."""
+    """Render single/multi-file document upload, batch summary, and user document list."""
     max_mb = ingestion_service.max_file_size_bytes / (1024 * 1024)
 
-    uploaded_file = st.file_uploader(
-        "Upload a document (PDF or TXT)",
+    uploader_nonce = int(st.session_state.get("uploader_nonce", 0) or 0)
+    uploaded_files = st.file_uploader(
+        "Upload one or more documents (PDF or TXT)",
         type=["pdf", "txt"],
-        help=f"Maximum supported file size: {max_mb:.0f} MB.",
+        accept_multiple_files=True,
+        key=f"doc_uploader_{uploader_nonce}",
+        help=f"Maximum {MAX_FILES_PER_BATCH} files per batch, up to {max_mb:.0f} MB per file.",
     )
 
-    if uploaded_file is not None:
-        reported_size = int(getattr(uploaded_file, "size", 0) or 0)
-        try:
-            display_name = sanitize_filename(uploaded_file.name)
-        except Exception:  # noqa: BLE001
-            display_name = "uploaded_document"
-        ext = Path(display_name).suffix.lstrip(".").upper() or "UNKNOWN"
+    if uploaded_files:
+        too_many = len(uploaded_files) > MAX_FILES_PER_BATCH
+        if too_many:
+            st.warning(
+                f"Selected {len(uploaded_files)} files. Only the first {MAX_FILES_PER_BATCH} "
+                "files will be processed in this batch."
+            )
+            selected_files = uploaded_files[:MAX_FILES_PER_BATCH]
+        else:
+            selected_files = list(uploaded_files)
+
+        preview_rows: list[dict[str, Any]] = []
+        valid_entries: list[tuple[Any, str, int]] = []
+        oversized_count = 0
+        for uf in selected_files:
+            reported_size = int(getattr(uf, "size", 0) or 0)
+            try:
+                display_name = sanitize_filename(uf.name)
+            except Exception:  # noqa: BLE001
+                display_name = "uploaded_document"
+            ext = Path(display_name).suffix.lstrip(".").upper() or "UNKNOWN"
+            is_oversized = reported_size > ingestion_service.max_file_size_bytes
+            if is_oversized:
+                oversized_count += 1
+            else:
+                valid_entries.append((uf, display_name, reported_size))
+            preview_rows.append(
+                {
+                    "File Name": display_name,
+                    "Type": ext,
+                    "Size": _format_file_size(reported_size),
+                    "Check": f"Exceeds {max_mb:.1f} MB limit" if is_oversized else "Ready",
+                }
+            )
 
         with st.container(border=True):
-            st.markdown("**File Preview**")
-            p1, p2, p3 = st.columns(3)
-            p1.write(f"**Name:** `{display_name}`")
-            p2.write(f"**Type:** `{ext}`")
-            p3.write(f"**Size:** `{_format_file_size(reported_size)}`")
+            st.markdown(f"**Selected Files ({len(selected_files)})**")
+            st.dataframe(preview_rows, width="stretch", hide_index=True)
 
-        oversized_preview = reported_size > ingestion_service.max_file_size_bytes
-        if oversized_preview:
+        if oversized_count:
             st.error(
-                f"File exceeds the maximum allowed upload size of {max_mb:.1f} MB."
+                f"{oversized_count} file(s) exceed the maximum allowed size of {max_mb:.1f} MB "
+                "and will be skipped."
             )
 
         allow_duplicate = st.checkbox(
-            "Allow re-ingestion if this file already exists",
+            "Allow re-ingestion if a file already exists",
             value=False,
         )
 
-        if st.button("Upload and Process Document", type="primary", disabled=oversized_preview):
-            raw_bytes = uploaded_file.getvalue()
-            file_hash = hashlib.sha256(raw_bytes).hexdigest()
-            upload_signature = f"{session.user_id}:{display_name}:{len(raw_bytes)}:{file_hash}"
-            already_processed = (
-                st.session_state.get("last_upload_signature") == upload_signature
-                and st.session_state.get("last_ingestion_result") is not None
-                and st.session_state["last_ingestion_result"].status == "completed"
-                and not allow_duplicate
-            )
+        btn_label = (
+            "Upload and Process Document"
+            if len(valid_entries) == 1
+            else f"Upload and Process {len(valid_entries)} Documents"
+        )
+        if st.button(btn_label, type="primary", disabled=len(valid_entries) == 0, key="upload_process_btn"):
+            sig_map: dict[str, IngestionResult] = st.session_state.setdefault("last_upload_signatures", {})
+            batch_results: list[IngestionResult] = []
+            skipped_in_session = 0
+            progress = st.progress(0.0, text="Preparing upload batch...")
+            total = len(valid_entries)
 
-            if already_processed:
-                st.info(
-                    "This file was already processed in the current session. "
-                    "Enable 'Allow re-ingestion' to process it again."
+            for idx, (uf, display_name, _reported_size) in enumerate(valid_entries, start=1):
+                progress.progress((idx - 1) / total, text=f"Processing {idx}/{total}: {display_name}...")
+                raw_bytes = uf.getvalue()
+                file_hash = hashlib.sha256(raw_bytes).hexdigest()
+                upload_signature = f"{session.user_id}:{display_name}:{len(raw_bytes)}:{file_hash}"
+                prev_res = sig_map.get(upload_signature)
+                already_processed = (
+                    prev_res is not None
+                    and prev_res.status == "completed"
+                    and not allow_duplicate
                 )
-            else:
-                with st.spinner("Extracting, chunking, embedding, and storing document..."):
-                    try:
-                        result = ingestion_service.ingest_document(
-                            uploaded_file.name,
-                            raw_bytes,
-                            auth_session=session,
-                            allow_duplicate=allow_duplicate,
-                            verify_remote=False,
-                        )
-                    except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
-                        if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
-                            _reset_user_session_data(clear_auth=True)
-                            st.session_state["auth_notice"] = str(exc)
-                            st.rerun()
-                        st.error(str(exc))
-                        return []
+
+                if already_processed:
+                    skipped_in_session += 1
+                    continue
+
+                try:
+                    result = ingestion_service.ingest_document(
+                        uf.name,
+                        raw_bytes,
+                        auth_session=session,
+                        allow_duplicate=allow_duplicate,
+                        verify_remote=False,
+                    )
+                except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
+                    progress.empty()
+                    if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
+                        _reset_user_session_data(clear_auth=True)
+                        st.session_state["auth_notice"] = str(exc)
+                        st.rerun()
+                    st.error(str(exc))
+                    return []
+
+                sig_map[upload_signature] = result
                 st.session_state["last_upload_signature"] = upload_signature
                 st.session_state["last_ingestion_result"] = result
-                _load_documents_cached(ingestion_service, session, force_refresh=True)
+                batch_results.append(result)
 
-    last_result: IngestionResult | None = st.session_state.get("last_ingestion_result")
-    if last_result is not None:
-        _render_ingestion_summary(last_result)
+            progress.progress(1.0, text=f"Completed batch ({len(batch_results)} processed).")
+            progress.empty()
+
+            if skipped_in_session:
+                st.session_state["doc_action_notice"] = (
+                    f"Skipped {skipped_in_session} file(s) already processed in this session. "
+                    "Enable 'Allow re-ingestion' to process them again."
+                )
+
+            if batch_results:
+                st.session_state["last_batch_results"] = batch_results
+                _load_documents_cached(ingestion_service, session, force_refresh=True)
+            else:
+                st.session_state.pop("last_batch_results", None)
+
+            # Rotate uploader widget key so processed files are cleared automatically from the dropzone.
+            st.session_state["uploader_nonce"] = uploader_nonce + 1
+            st.rerun()
+
+    batch_results = st.session_state.get("last_batch_results")
+    if isinstance(batch_results, list) and len(batch_results) > 1:
+        ok_count = sum(1 for r in batch_results if r.status == "completed" and not r.is_duplicate)
+        dup_count = sum(1 for r in batch_results if r.status == "completed" and r.is_duplicate)
+        fail_count = sum(1 for r in batch_results if r.status != "completed")
+        st.subheader("Batch Upload Summary")
+        b1, b2, b3 = st.columns(3)
+        b1.metric("Ingested", ok_count)
+        b2.metric("Duplicates Skipped", dup_count)
+        b3.metric("Failed", fail_count)
+        for res in batch_results:
+            badge = "⚠️ Duplicate" if res.is_duplicate else ("✅ Completed" if res.status == "completed" else "❌ Failed")
+            with st.expander(f"{badge} — {res.file_name} ({res.chunk_count} chunks)", expanded=(res.status != "completed")):
+                _render_ingestion_summary(res)
+    else:
+        last_result: IngestionResult | None = st.session_state.get("last_ingestion_result")
+        if last_result is not None:
+            _render_ingestion_summary(last_result)
 
     st.divider()
     return _render_ingested_documents(ingestion_service, session)
