@@ -110,17 +110,46 @@ class DocumentRepository:
         file_name: str,
         file_size: int,
     ) -> DocumentRecord | None:
-        """Return the latest completed document owned by the current user matching name & size."""
+        """Return the latest completed document owned by the current user matching name & size.
+
+        Executes a targeted RLS-enforced PostgREST lookup backed by `idx_documents_user_dedup`
+        so duplicate checks never aggregate chunk counts or miss matches beyond 100 documents.
+        Note: `(file_name, file_size)` preserves the existing duplicate definition; SHA-256
+        content hashing is recommended as a separate backward-compatible enhancement.
+        """
         session = _require_valid_session(auth_session)
-        docs = self.list_documents(session, limit=100)
-        for doc in docs:
-            if (
-                doc.file_name == file_name
-                and doc.file_size == file_size
-                and doc.status == "completed"
-            ):
-                return doc
-        return None
+        if not isinstance(file_name, str) or not file_name.strip():
+            return None
+        if isinstance(file_size, bool) or not isinstance(file_size, int) or file_size <= 0:
+            return None
+
+        try:
+            rows = self._rest.request(
+                session.access_token,
+                "GET",
+                "documents",
+                params={
+                    "file_name": f"eq.{file_name}",
+                    "file_size": f"eq.{file_size}",
+                    "status": "eq.completed",
+                    "select": "id,file_name,file_type,file_size,status,created_at",
+                    "order": "created_at.desc,id.desc",
+                    "limit": "1",
+                },
+            )
+        except (AuthenticationError, AuthorizationError, DatabaseError):
+            raise
+        except RuntimeError as exc:
+            cid = generate_correlation_id()
+            raise DocumentPersistenceError(
+                f"Failed to check for duplicate document ({type(exc).__name__}).",
+                operation="find_completed_document",
+                correlation_id=cid,
+            ) from exc
+
+        if not isinstance(rows, list) or not rows:
+            return None
+        return _row_to_record(rows[0])
 
     def save_document_with_chunks(
         self,

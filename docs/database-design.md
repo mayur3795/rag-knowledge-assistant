@@ -1,6 +1,6 @@
 # Database Design — Supabase PostgreSQL & `pgvector`
 
-This document describes the live relational and vector database schema enforced across migrations `001`–`004` in `migrations/`.
+This document describes the live relational and vector database schema enforced across migrations `001`–`005` in `migrations/`.
 
 ## E. Supabase Database Entity-Relationship Diagram
 
@@ -54,7 +54,7 @@ erDiagram
 2. **`public.documents`**
    - `user_id` (`uuid REFERENCES auth.users(id) ON DELETE CASCADE`, `DEFAULT auth.uid()`), protected from ownership change by `prevent_document_owner_change()`.
    - Constraints: `documents_status_check`, `documents_file_type_check` (`'pdf'`, `'txt'`), `documents_file_size_positive_check` (`> 0`).
-   - Indexes: `documents_pkey`, `idx_documents_user_id`, composite `idx_documents_user_status_created (user_id, status, created_at DESC)`.
+   - Indexes: `documents_pkey`, composite `idx_documents_user_status_created (user_id, status, created_at DESC)`, and partial composite `idx_documents_user_dedup (user_id, file_name, file_size, created_at DESC) WHERE status = 'completed'` (redundant `idx_documents_user_id` dropped in Migration `005`).
 3. **`public.document_chunks`**
    - `document_id -> public.documents(id) ON DELETE CASCADE`.
    - `embedding vector(384)` indexed via `idx_document_chunks_embedding USING hnsw (embedding vector_cosine_ops)`.
@@ -69,12 +69,12 @@ erDiagram
 | `begin_document_ingestion` | `SECURITY INVOKER` | Starts `'processing'` document for batched uploads (`> 100` chunks) |
 | `append_document_chunks_batch` | `SECURITY INVOKER` | Appends `1..500` validated chunks (`<= 2000` total) with `FOR UPDATE` ownership check |
 | `complete_document_ingestion` | `SECURITY INVOKER` | Promotes `'processing'` document to `'completed'` after verifying `>= 1` chunk |
-| `match_document_chunks` | `SECURITY INVOKER` | HNSW cosine similarity search (`hnsw.iterative_scan = strict_order`, `statement_timeout = '10000'`) |
-| `list_user_documents` | `SECURITY INVOKER` | Paginated (`p_limit`, `p_offset`) document listing with chunk counts |
+| `match_document_chunks` | `SECURITY INVOKER` | Split unfiltered vs `filter_document_id` HNSW cosine search with late row lookup (`hnsw.iterative_scan = strict_order`, `statement_timeout = '10000'`) |
+| `list_user_documents` | `SECURITY INVOKER` | Pre-limit paginated (`p_limit`, `p_offset`) document listing CTE (`created_at DESC, id DESC`) counting chunks only for the selected page |
 | `cleanup_stale_processing_documents` | `SECURITY INVOKER` | Cleans caller-owned `'processing'` documents older than `p_max_age_minutes` |
 | `admin_list_users`, `admin_set_user_active` | `SECURITY DEFINER` | Admin-only user directory & activation toggle (`current_user_is_admin()`, zero document access) |
 
 ## Migrations & Rollbacks
 
-- Forward migrations: `migrations/001_auth_ownership_rls.sql` → `002_security_hardening.sql` → `003_batched_ingestion.sql` → `004_db_reliability.sql`.
-- Rollback scripts: `migrations/004_db_reliability_rollback.sql` → `003` → `002` → `001`.
+- Forward migrations: `migrations/001_auth_ownership_rls.sql` → `002_security_hardening.sql` → `003_batched_ingestion.sql` → `004_db_reliability.sql` → `005_phase11_query_perf.sql`.
+- Rollback scripts: `migrations/005_phase11_query_perf_rollback.sql` → `004` → `003` → `002` → `001`.

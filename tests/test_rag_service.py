@@ -309,6 +309,30 @@ class TestRagService(unittest.TestCase):
         self.assertEqual(res.answer, INSUFFICIENT_CONTEXT_ANSWER)
         self.assertEqual(res.citations, [])
 
+    def test_rag_validates_session_once_and_passes_verify_remote_false_to_retrieval(self) -> None:
+        mock_auth = MagicMock()
+        mock_auth.validate_session.side_effect = lambda sess, verify_remote=True: sess
+        mock_ret = MagicMock()
+        mock_ret.retrieve.return_value = RetrievalResponse(
+            query="Ping?",
+            results=[],
+            top_k=3,
+            similarity_threshold=0.35,
+            duration_seconds=0.01,
+        )
+        sess = _make_session()
+        svc = RagService(retrieval_service=mock_ret, llm_service=_mock_llm(), auth_service=mock_auth)
+
+        svc.answer_question("Ping?", auth_session=sess, verify_remote=True)
+        mock_auth.validate_session.assert_called_once_with(sess, verify_remote=True)
+        self.assertIs(mock_ret.retrieve.call_args.kwargs["verify_remote"], False)
+
+        mock_auth.validate_session.reset_mock()
+        mock_ret.retrieve.reset_mock()
+        svc.answer_question("Ping?", auth_session=sess, verify_remote=False)
+        mock_auth.validate_session.assert_called_once_with(sess, verify_remote=False)
+        self.assertIs(mock_ret.retrieve.call_args.kwargs["verify_remote"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

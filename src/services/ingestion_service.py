@@ -65,39 +65,50 @@ class IngestionService:
             self.resource_limits.max_txt_size_bytes,
         )
 
-    def _validate_session(self, auth_session: AuthSession | None) -> AuthSession:
+    def _validate_session(
+        self,
+        auth_session: AuthSession | None,
+        *,
+        verify_remote: bool = True,
+    ) -> AuthSession:
         if self._auth_validator is not None:
             return self._auth_validator(auth_session)
         if self._auth_service is None:
             self._auth_service = AuthService()
-        return self._auth_service.validate_session(auth_session)
+        return self._auth_service.validate_session(auth_session, verify_remote=verify_remote)
 
     def list_user_documents(
         self,
         auth_session: AuthSession | None,
         *,
         limit: int = 50,
+        offset: int = 0,
+        verify_remote: bool = True,
     ) -> list[DocumentRecord]:
         """Return only the authenticated user's documents."""
-        valid_session = self._validate_session(auth_session)
-        return self.repository.list_documents(valid_session, limit=limit)
+        valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
+        return self.repository.list_documents(valid_session, limit=limit, offset=offset)
 
     def get_user_document(
         self,
         auth_session: AuthSession | None,
         document_id: str,
+        *,
+        verify_remote: bool = True,
     ) -> DocumentRecord | None:
         """Return a single document if owned by the authenticated user."""
-        valid_session = self._validate_session(auth_session)
+        valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
         return self.repository.get_document(valid_session, document_id)
 
     def delete_user_document(
         self,
         auth_session: AuthSession | None,
         document_id: str,
+        *,
+        verify_remote: bool = True,
     ) -> bool:
         """Delete a document only if owned by the authenticated user."""
-        valid_session = self._validate_session(auth_session)
+        valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
         return self.repository.delete_document(valid_session, document_id)
 
     def ingest_document(
@@ -107,6 +118,7 @@ class IngestionService:
         *,
         auth_session: AuthSession | None = None,
         allow_duplicate: bool = False,
+        verify_remote: bool = True,
     ) -> IngestionResult:
         """Execute the full authenticated ingestion pipeline and return a structured result."""
         started = time.perf_counter()
@@ -118,7 +130,7 @@ class IngestionService:
         chunk_count = 0
         embedding_dim = self.embedding_service.expected_dimension
 
-        valid_session = self._validate_session(auth_session)
+        valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
         METRICS.increment("uploads_total")
 
         try:

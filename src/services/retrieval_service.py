@@ -96,12 +96,17 @@ class RetrievalService:
         self._auth_service = auth_service
         self._auth_validator = auth_validator
 
-    def _validate_session(self, auth_session: AuthSession | None) -> AuthSession:
+    def _validate_session(
+        self,
+        auth_session: AuthSession | None,
+        *,
+        verify_remote: bool = True,
+    ) -> AuthSession:
         if self._auth_validator is not None:
             return self._auth_validator(auth_session)
         if self._auth_service is None:
             self._auth_service = AuthService()
-        return self._auth_service.validate_session(auth_session)
+        return self._auth_service.validate_session(auth_session, verify_remote=verify_remote)
 
     def retrieve(
         self,
@@ -111,12 +116,18 @@ class RetrievalService:
         top_k: int | None = None,
         similarity_threshold: float | None = None,
         document_id: str | None = None,
+        verify_remote: bool = True,
     ) -> RetrievalResponse:
-        """Search indexed chunks semantically for an authenticated user."""
+        """Search indexed chunks semantically for an authenticated user.
+
+        Set `verify_remote=False` only when the caller already validated the session
+        within its TTL; PostgreSQL RLS and `current_user_is_active()` are still enforced
+        on every `match_document_chunks` RPC call.
+        """
         started = time.perf_counter()
         cid = generate_correlation_id()
 
-        valid_session = self._validate_session(auth_session)
+        valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
         cleaned_query = validate_query_text(query)
         resolved_k = validate_top_k(
             self.config.default_top_k if top_k is None else top_k,
@@ -190,6 +201,7 @@ class RetrievalService:
         request: RetrievalRequest,
         *,
         auth_session: AuthSession | None = None,
+        verify_remote: bool = True,
     ) -> RetrievalResponse:
         """Execute semantic search from a validated `RetrievalRequest` object."""
         return self.retrieve(
@@ -198,4 +210,5 @@ class RetrievalService:
             top_k=request.top_k,
             similarity_threshold=request.similarity_threshold,
             document_id=request.document_id,
+            verify_remote=verify_remote,
         )

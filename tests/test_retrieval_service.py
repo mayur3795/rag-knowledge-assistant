@@ -205,6 +205,27 @@ class TestRetrievalService(unittest.TestCase):
             with self.assertRaises(RetrievalValidationError):
                 RetrievalConfig.from_env()
 
+    def test_retrieve_forwards_verify_remote_flag(self) -> None:
+        mock_auth = MagicMock()
+        mock_auth.validate_session.side_effect = lambda sess, verify_remote=True: sess
+        mock_emb = MagicMock()
+        mock_emb.expected_dimension = 384
+        mock_emb.embed_query.return_value = [0.05] * 384
+        mock_repo = MagicMock()
+        mock_repo.search_similar_chunks.return_value = [_chunk("d1", "doc1.pdf", 0, 0.85)]
+
+        service = RetrievalService(
+            embedding_service=mock_emb,
+            repository=mock_repo,
+            auth_service=mock_auth,
+        )
+        sess = _make_session()
+        service.retrieve("q1", auth_session=sess)
+        mock_auth.validate_session.assert_called_with(sess, verify_remote=True)
+
+        service.retrieve("q2", auth_session=sess, verify_remote=False)
+        mock_auth.validate_session.assert_called_with(sess, verify_remote=False)
+
 
 if __name__ == "__main__":
     unittest.main()

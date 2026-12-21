@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -26,14 +27,63 @@ from src.services.auth_service import (
 from src.services.document_extractor import sanitize_filename
 from src.services.embedding_service import EmbeddingService
 from src.services.ingestion_service import IngestionService
-from src.services.llm_service import OllamaService
+from src.services.llm_service import create_llm_service
 from src.services.rag_service import RagService
 from src.services.retrieval_service import RetrievalService
 
 
 SESSION_REMOTE_VERIFY_TTL_SECONDS = 60.0
+_ALLOWED_STREAMLIT_SECRET_KEYS: tuple[str, ...] = (
+    "APP_ENV",
+    "LOG_LEVEL",
+    "SUPABASE_URL",
+    "SUPABASE_ANON_KEY",
+    "SUPABASE_AUTH_TIMEOUT_SECONDS",
+    "EMBEDDING_MODEL_NAME",
+    "EMBEDDING_QUERY_CACHE_SIZE",
+    "MODEL_CACHE_DIR",
+    "MAX_UPLOAD_SIZE_MB",
+    "MAX_TXT_SIZE_MB",
+    "MAX_PDF_PAGES",
+    "MAX_EXTRACTED_TEXT_CHARS",
+    "MAX_CHUNKS_PER_DOCUMENT",
+    "MAX_CHUNK_CHARS",
+    "CHUNK_BATCH_SIZE",
+    "RETRIEVAL_TOP_K",
+    "RETRIEVAL_SIMILARITY_THRESHOLD",
+    "RAG_MAX_CONTEXT_CHARS",
+    "LLM_PROVIDER",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_MODEL",
+    "OLLAMA_TIMEOUT_SECONDS",
+    "GROQ_API_KEY",
+    "GROQ_MODEL",
+    "GROQ_TIMEOUT_SECONDS",
+    "GROQ_MAX_TOKENS",
+    "GEMINI_API_KEY",
+    "GEMINI_MODEL",
+    "GEMINI_TIMEOUT_SECONDS",
+    "GEMINI_MAX_TOKENS",
+)
 configure_logging()
 logger = logging.getLogger(__name__)
+
+
+def _load_streamlit_secrets_into_env() -> None:
+    """Populate missing runtime env vars from `st.secrets` (never loading DB admin creds)."""
+    try:
+        secrets = st.secrets
+    except Exception:  # noqa: BLE001
+        return
+    for key in _ALLOWED_STREAMLIT_SECRET_KEYS:
+        if os.getenv(key):
+            continue
+        try:
+            val = secrets.get(key)
+        except Exception:  # noqa: BLE001
+            continue
+        if val is not None and str(val).strip():
+            os.environ[key] = str(val).strip()
 
 
 def _format_file_size(num_bytes: int | None) -> str:
@@ -79,12 +129,17 @@ def get_rag_service() -> RagService:
         embedding_service=embedding_service,
         auth_service=auth_service,
     )
-    llm_service = OllamaService()
+    llm_service = create_llm_service()
     return RagService(
         retrieval_service=retrieval_service,
         llm_service=llm_service,
         auth_service=auth_service,
     )
+
+
+def _session_token_fingerprint(session: AuthSession) -> str:
+    """Return a short non-reversible SHA-256 fingerprint of the current access token."""
+    return hashlib.sha256(session.access_token.encode("utf-8")).hexdigest()[:16]
 
 
 def _reset_user_session_data(*, clear_auth: bool = False) -> None:
@@ -100,14 +155,28 @@ def _reset_user_session_data(*, clear_auth: bool = False) -> None:
         "session_owner_user_id",
     ]
     if clear_auth:
-        keys_to_clear.extend(["auth_session", "auth_session_validated_at"])
+        keys_to_clear.extend(
+            ["auth_session", "auth_session_validated_at", "auth_session_token_fp"]
+        )
     for key in keys_to_clear:
         st.session_state.pop(key, None)
 
 
+def _mark_session_remotely_verified(session: AuthSession) -> None:
+    """Record TTL timestamp bound strictly to the authenticated user_id and token fingerprint."""
+    st.session_state["auth_session_validated_at"] = time.monotonic()
+    st.session_state["auth_session_token_fp"] = _session_token_fingerprint(session)
+
+
 def _should_verify_session_remotely(session: AuthSession) -> bool:
-    """Return True when remote session verification TTL has elapsed or session expired."""
+    """Return True when remote session verification TTL has elapsed, token changed, or expired."""
     if session.is_expired():
+        return True
+    prev_owner = st.session_state.get("session_owner_user_id")
+    if prev_owner is not None and prev_owner != session.user_id:
+        return True
+    prev_fp = st.session_state.get("auth_session_token_fp")
+    if not isinstance(prev_fp, str) or prev_fp != _session_token_fingerprint(session):
         return True
     last_checked = st.session_state.get("auth_session_validated_at")
     if not isinstance(last_checked, (int, float)):
@@ -139,7 +208,7 @@ def _load_documents_cached(
         return st.session_state["cached_documents"], st.session_state.get("cached_documents_error")
 
     try:
-        docs = service.list_user_documents(session, limit=50)
+        docs = service.list_user_documents(session, limit=50, verify_remote=False)
         st.session_state["cached_documents"] = docs
         st.session_state["cached_documents_owner_id"] = session.user_id
         st.session_state["cached_documents_error"] = None
@@ -189,7 +258,7 @@ def _render_auth_screen(auth_service: AuthService) -> None:
                     _reset_user_session_data(clear_auth=True)
                     st.session_state["auth_session"] = session
                     st.session_state["session_owner_user_id"] = session.user_id
-                    st.session_state["auth_session_validated_at"] = time.monotonic()
+                    _mark_session_remotely_verified(session)
                     st.rerun()
 
     with signup_tab:
@@ -221,7 +290,7 @@ def _render_auth_screen(auth_service: AuthService) -> None:
                             _reset_user_session_data(clear_auth=True)
                             st.session_state["auth_session"] = session
                             st.session_state["session_owner_user_id"] = session.user_id
-                            st.session_state["auth_session_validated_at"] = time.monotonic()
+                            _mark_session_remotely_verified(session)
                             st.rerun()
                         else:
                             st.success(message)
@@ -320,7 +389,7 @@ def _render_ingested_documents(
         if st.button("Delete Selected Document", key="delete_doc_btn"):
             target_id = doc_options[selected_label]
             try:
-                deleted = service.delete_user_document(session, target_id)
+                deleted = service.delete_user_document(session, target_id, verify_remote=False)
             except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
                 if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
                     _reset_user_session_data(clear_auth=True)
@@ -385,13 +454,15 @@ def _render_sidebar(
         st.divider()
         st.header("System Status")
         st.caption("Embeddings: `all-MiniLM-L6-v2` (Local CPU, 384-d)")
-        st.caption(f"LLM Model: `{rag_service.llm_service.config.model_name}` (Ollama)")
+        raw_provider = getattr(rag_service.llm_service, "provider_name", "ollama")
+        provider_label = (raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else "ollama").capitalize()
+        st.caption(f"LLM Model: `{rag_service.llm_service.config.model_name}` ({provider_label})")
         st.caption(
             f"Retrieval: Top-{rag_service.retrieval_service.config.default_top_k} | "
             f"Min Similarity {rag_service.retrieval_service.config.default_similarity_threshold:.2f}"
         )
 
-        if st.button("Check Ollama Status", key="check_ollama_btn"):
+        if st.button(f"Check {provider_label} Status", key="check_ollama_btn"):
             st.session_state["ollama_health"] = rag_service.llm_service.check_health()
 
         if st.button("Check Full System Health", key="check_full_health_btn"):
@@ -410,11 +481,11 @@ def _render_sidebar(
         health: OllamaHealthStatus | None = st.session_state.get("ollama_health")
         if health is not None:
             if health.available and health.model_installed:
-                st.success(f"Ollama ready (`{health.configured_model}`)")
+                st.success(f"{provider_label} ready (`{health.configured_model}`)")
             elif health.available:
-                st.warning(health.error_message or "Configured Ollama model is not installed.")
+                st.warning(health.error_message or f"Configured {provider_label} model is not available.")
             else:
-                st.error(health.error_message or "Ollama service is unavailable.")
+                st.error(health.error_message or f"{provider_label} service is unavailable.")
 
         st.divider()
         if st.button("Clear Chat History", key="clear_chat_btn"):
@@ -473,13 +544,22 @@ def _render_chat_tab(
             response: RagResponse = rag_service.answer_question(
                 cleaned_query,
                 auth_session=session,
+                verify_remote=False,
             )
 
         if response.status == "error":
             lowered_err = response.answer.lower()
+            raw_err = (response.error_message or "").lower()
+            combined_err = f"{lowered_err} {raw_err}"
             if any(
-                marker in lowered_err
-                for marker in ("account has been disabled", "session has expired", "please sign in")
+                marker in combined_err
+                for marker in (
+                    "account has been disabled",
+                    "unauthorized: active authenticated user required",
+                    "session has expired",
+                    "invalid or expired",
+                    "please sign in",
+                )
             ):
                 _reset_user_session_data(clear_auth=True)
                 st.session_state["auth_notice"] = response.answer
@@ -581,6 +661,7 @@ def _render_upload_tab(
                             raw_bytes,
                             auth_session=session,
                             allow_duplicate=allow_duplicate,
+                            verify_remote=False,
                         )
                     except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
                         if isinstance(exc, (SessionExpiredError, AccountDisabledError, AuthenticationError)):
@@ -680,11 +761,12 @@ def main() -> None:
         page_icon="📚",
         layout="centered",
     )
+    _load_streamlit_secrets_into_env()
 
     st.title("Mini Knowledge AI – RAG Assistant")
     st.markdown(
         "Private multi-user knowledge assistant powered by Supabase Auth + RLS, "
-        "`all-MiniLM-L6-v2` CPU embeddings, `pgvector`, and local Ollama inference."
+        "`all-MiniLM-L6-v2` CPU embeddings, `pgvector`, and configurable LLM inference."
     )
 
     auth_service = get_auth_service()
@@ -699,7 +781,7 @@ def main() -> None:
         active_session = auth_service.validate_session(raw_session, verify_remote=verify_remote)
         st.session_state["auth_session"] = active_session
         if verify_remote:
-            st.session_state["auth_session_validated_at"] = time.monotonic()
+            _mark_session_remotely_verified(active_session)
     except (SessionExpiredError, AuthenticationError, AccountDisabledError) as exc:
         _reset_user_session_data(clear_auth=True)
         st.session_state["auth_notice"] = str(exc)

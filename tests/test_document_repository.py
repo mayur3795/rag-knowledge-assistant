@@ -189,6 +189,16 @@ class TestDocumentRepository(unittest.TestCase):
                     "created_at": now.isoformat(),
                 }
             ],
+            [
+                {
+                    "id": doc_uuid,
+                    "file_name": "a.pdf",
+                    "file_type": "pdf",
+                    "file_size": 100,
+                    "status": "completed",
+                    "created_at": now.isoformat(),
+                }
+            ],
             [{"id": doc_uuid}],
             [],
         ]
@@ -202,11 +212,54 @@ class TestDocumentRepository(unittest.TestCase):
         found = repo.find_completed_document(session, "a.pdf", 100)
         self.assertIsNotNone(found)
         self.assertEqual(found.id, doc_uuid)
+        first_req = mock_rest.request.call_args_list[0]
+        self.assertEqual(first_req.args[1], "GET")
+        self.assertEqual(first_req.args[2], "documents")
+        self.assertEqual(first_req.kwargs["params"]["file_name"], "eq.a.pdf")
+        self.assertEqual(first_req.kwargs["params"]["file_size"], "eq.100")
+        self.assertEqual(first_req.kwargs["params"]["status"], "eq.completed")
+        self.assertEqual(first_req.kwargs["params"]["limit"], "1")
 
         got = repo.get_document(session, doc_uuid)
         self.assertIsNotNone(got)
         self.assertTrue(repo.delete_document(session, doc_uuid))
         self.assertFalse(repo.delete_document(session, doc_uuid))
+
+    def test_find_completed_document_targeted_lookup_edge_cases(self) -> None:
+        now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        doc_uuid = "55555555-5555-5555-5555-555555555555"
+        mock_rest = MagicMock()
+        mock_rest.request.side_effect = [
+            [],  # different filename / size / incomplete / other user
+            [
+                {
+                    "id": doc_uuid,
+                    "file_name": "report.pdf",
+                    "file_type": "pdf",
+                    "file_size": 4096,
+                    "status": "completed",
+                    "created_at": now.isoformat(),
+                }
+            ],
+        ]
+        repo = DocumentRepository(rest_client=mock_rest)
+        session = _make_session()
+
+        self.assertIsNone(repo.find_completed_document(session, "   ", 100))
+        self.assertIsNone(repo.find_completed_document(session, "report.pdf", 0))
+        self.assertIsNone(repo.find_completed_document(session, "report.pdf", True))  # type: ignore[arg-type]
+        self.assertIsNone(repo.find_completed_document(session, "missing.pdf", 4096))
+
+        found = repo.find_completed_document(session, "report.pdf", 4096)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, doc_uuid)
+        # Never calls list_user_documents RPC (works beyond 100 documents without chunk joins)
+        mock_rest.rpc.assert_not_called()
+
+        with self.assertRaises(AuthenticationError):
+            repo.find_completed_document(None, "report.pdf", 4096)
+        with self.assertRaises(AccountDisabledError):
+            repo.find_completed_document(_make_session(active=False), "report.pdf", 4096)
 
 
 if __name__ == "__main__":

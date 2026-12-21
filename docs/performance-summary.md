@@ -47,4 +47,4 @@ This document summarizes measured CPU, memory, latency, and resource behavior on
 - **Zero-LLM Short-Circuits:** Out-of-scope (`no_context`) and prompt-injection queries consume `0.0 ms` of Ollama CPU time.
 - **Latency Drivers:** On CPU-only hardware, `qwen2.5:1.5b` generation (`2.5s–27.4s` depending on cold load & prompt length) and per-call remote Supabase Auth + profile HTTPS verification (`~0.8s–2.2s` retrieval total vs `~0.3s` DB HNSW RPC) dominate end-to-end response times.
 
-See [docs/performance-benchmark.md](performance-benchmark.md) and [docs/performance-optimization.md](performance-optimization.md) for historical optimization comparisons.
+See [docs/performance-benchmark.md](performance-benchmark.md), [docs/performance-optimization.md](performance-optimization.md), and [docs/phase-11-performance-report.md](phase-11-performance-report.md) (Phase 11 before/after benchmarks: `261.1 ms` TTL-reused retrieval, `0.0032 ms` cached query embedding, Migration `005` `EXPLAIN ANALYZE`) for optimization comparisons.

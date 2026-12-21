@@ -110,7 +110,22 @@ class _InMemoryRlsSimulator:
 
     def request(self, token: str, method: str, path: str, *, params: dict | None = None, **_kwargs) -> Any:
         uid = self._uid(token)
-        doc_id = (params or {}).get("id", "").removeprefix("eq.")
+        p = params or {}
+        if method == "GET" and "file_name" in p and "file_size" in p:
+            target_name = p["file_name"].removeprefix("eq.")
+            target_size = int(p["file_size"].removeprefix("eq."))
+            target_status = p.get("status", "eq.completed").removeprefix("eq.")
+            matches = [
+                d
+                for d in self.docs.values()
+                if d["user_id"] == uid
+                and d["file_name"] == target_name
+                and d["file_size"] == target_size
+                and d["status"] == target_status
+            ]
+            matches.sort(key=lambda d: d["created_at"], reverse=True)
+            return matches[:1]
+        doc_id = p.get("id", "").removeprefix("eq.")
         doc = self.docs.get(doc_id)
         if method == "GET":
             return [doc] if doc and doc["user_id"] == uid else []
@@ -236,6 +251,31 @@ class TestMultiUserSecurityIsolation(unittest.TestCase):
                 b"hello",
                 auth_session=self.user_a,
                 user_id=self.user_b.user_id,  # type: ignore[call-arg]
+            )
+
+    def test_duplicate_detection_isolated_and_disabled_user_blocked_at_db_layer(self) -> None:
+        # User A uploads shared_name.txt; User B checking duplicate must NOT see User A's file
+        payload = b"Identical file bytes for User A and User B isolation check."
+        res_a = self.ingestion.ingest_document("shared_name.txt", payload, auth_session=self.user_a)
+        self.assertEqual(res_a.status, "completed")
+        self.assertIsNotNone(self.doc_repo.find_completed_document(self.user_a, "shared_name.txt", len(payload)))
+        self.assertIsNone(self.doc_repo.find_completed_document(self.user_b, "shared_name.txt", len(payload)))
+
+        # Disabled user whose in-memory session still looks active (is_active=True)
+        # MUST still be blocked by DB/RLS even when verify_remote=False!
+        self.sim.disabled_uids.add(self.user_a.user_id)
+        mock_auth = MagicMock()
+        mock_auth.validate_session.side_effect = lambda sess, verify_remote=True: sess
+        ret_with_ttl = RetrievalService(
+            embedding_service=self.emb,
+            repository=self.ret_repo,
+            auth_service=mock_auth,
+        )
+        with self.assertRaises(AccountDisabledError):
+            ret_with_ttl.retrieve(
+                "shared_name",
+                auth_session=self.user_a,
+                verify_remote=False,
             )
 
 

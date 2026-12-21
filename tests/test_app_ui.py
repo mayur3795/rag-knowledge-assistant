@@ -160,7 +160,7 @@ class TestStreamlitAppUI(unittest.TestCase):
             created_at=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
             chunk_count=2,
         )
-        mock_ingestion.list_user_documents.side_effect = lambda sess, limit=50: (
+        mock_ingestion.list_user_documents.side_effect = lambda sess, limit=50, verify_remote=True: (
             [doc_a] if sess.user_id == "user-a" else []
         )
 
@@ -321,10 +321,99 @@ class TestStreamlitAppUI(unittest.TestCase):
             del_btn.click().run(timeout=15)
 
         self.assertFalse(at.exception)
-        mock_ingestion.delete_user_document.assert_called_once_with(session_a, doc_id)
+        mock_ingestion.delete_user_document.assert_called_once_with(session_a, doc_id, verify_remote=False)
         self.assertNotIn("last_upload_signature", at.session_state)
         self.assertNotIn("last_ingestion_result", at.session_state)
         self.assertTrue(any("Document deleted." in s.value for s in at.success))
+
+    def test_ttl_reused_within_window_and_invalidated_on_token_change(self) -> None:
+        import hashlib
+
+        session_a = _make_session("user-a", "alice@example.com")
+        refreshed_a = AuthSession(
+            access_token="jwt-user-a-refreshed",
+            refresh_token="ref-user-a-2",
+            expires_at=int(time.time()) + 3600,
+            user_id="user-a",
+            email="alice@example.com",
+            profile=session_a.profile,
+        )
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = []
+        mock_rag = _mock_rag_service()
+        mock_rag.answer_question.return_value = RagResponse(
+            query="Ping?",
+            answer="Pong.",
+            citations=[],
+            has_sufficient_context=False,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=0,
+            status="no_context",
+            retrieval_latency_ms=250.0,
+            llm_latency_ms=0.0,
+            total_latency_ms=251.0,
+        )
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=mock_rag),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.session_state["session_owner_user_id"] = "user-a"
+            at.session_state["auth_session_validated_at"] = time.monotonic()
+            at.session_state["auth_session_token_fp"] = hashlib.sha256(
+                session_a.access_token.encode("utf-8")
+            ).hexdigest()[:16]
+            at.run(timeout=15)
+
+            # Within 60s TTL & matching token fingerprint -> NO remote verify
+            mock_auth.validate_session.assert_called_with(session_a, verify_remote=False)
+            at.chat_input[0].set_value("Ping?").run(timeout=15)
+            mock_rag.answer_question.assert_called_with("Ping?", auth_session=session_a, verify_remote=False)
+
+            # Token refreshed/changed -> MUST immediately re-verify remotely
+            at.session_state["auth_session"] = refreshed_a
+            at.run(timeout=15)
+            mock_auth.validate_session.assert_called_with(refreshed_a, verify_remote=True)
+
+    def test_disabled_user_rpc_error_in_chat_clears_session(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com")
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = []
+        mock_rag = _mock_rag_service()
+        mock_rag.answer_question.return_value = RagResponse(
+            query="Secret?",
+            answer="Unable to retrieve relevant documents right now. Please try again shortly.",
+            citations=[],
+            has_sufficient_context=False,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=0,
+            status="error",
+            error_message="Unauthorized: active authenticated user required.",
+        )
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=mock_rag),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.run(timeout=15)
+            at.chat_input[0].set_value("Secret?").run(timeout=15)
+
+        self.assertFalse(at.exception)
+        self.assertNotIn("auth_session", at.session_state)
+        self.assertNotIn("auth_session_token_fp", at.session_state)
+        self.assertNotIn("auth_session_validated_at", at.session_state)
 
 
 if __name__ == "__main__":

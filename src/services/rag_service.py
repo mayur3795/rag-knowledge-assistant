@@ -150,12 +150,17 @@ class RagService:
         self._auth_validator = auth_validator
         self.config = config or RagConfig.from_env()
 
-    def _validate_session(self, auth_session: AuthSession | None) -> AuthSession:
+    def _validate_session(
+        self,
+        auth_session: AuthSession | None,
+        *,
+        verify_remote: bool = True,
+    ) -> AuthSession:
         if self._auth_validator is not None:
             return self._auth_validator(auth_session)
         if self._auth_service is None:
             self._auth_service = AuthService()
-        return self._auth_service.validate_session(auth_session)
+        return self._auth_service.validate_session(auth_session, verify_remote=verify_remote)
 
     def _prepare_context(
         self,
@@ -263,6 +268,7 @@ class RagService:
         top_k: int | None = None,
         similarity_threshold: float | None = None,
         document_id: str | None = None,
+        verify_remote: bool = True,
     ) -> RagResponse:
         """Execute the full authenticated RAG workflow from question to cited answer."""
         started = time.perf_counter()
@@ -271,7 +277,7 @@ class RagService:
         METRICS.increment("rag_requests_total")
 
         try:
-            valid_session = self._validate_session(auth_session)
+            valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
         except (AuthenticationError, AuthorizationError) as exc:
             total_ms = round((time.perf_counter() - started) * 1000.0, 2)
             return RagResponse(
@@ -325,6 +331,7 @@ class RagService:
                 top_k=top_k,
                 similarity_threshold=similarity_threshold,
                 document_id=document_id,
+                verify_remote=False,
             )
         except (
             AuthenticationError,

@@ -264,17 +264,19 @@ def collect_system_health(
                 ComponentHealth("supabase_db", False, f"Unavailable ({type(exc).__name__})")
             )
 
-    # 5. Ollama API & configured model check
+    # 5. Configured LLM provider check (Ollama default, optional Groq/Gemini cloud demo)
     if llm_service is not None:
+        raw_provider = getattr(llm_service, "provider_name", "ollama")
+        provider_name = raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else "ollama"
         health = llm_service.check_health()
         if health.available and health.model_installed:
-            components.append(ComponentHealth("ollama", True, f"Ready ({health.configured_model})"))
+            components.append(ComponentHealth(provider_name, True, f"Ready ({health.configured_model})"))
         elif health.available:
             components.append(
-                ComponentHealth("ollama", False, f"Model missing ({health.configured_model})")
+                ComponentHealth(provider_name, False, f"Model missing ({health.configured_model})")
             )
         else:
-            components.append(ComponentHealth("ollama", False, "Service unavailable"))
+            components.append(ComponentHealth(provider_name, False, "Service unavailable"))
 
     overall = all(c.healthy for c in components)
     return SystemHealthReport(

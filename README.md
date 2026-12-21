@@ -27,7 +27,7 @@ Mini Knowledge AI enables authenticated users to upload private PDF and UTF-8 TX
 rag-knowledge-assistant/
 ├── demo/                            # Synthetic PDF/TXT demo corpus & expected Q&A guide
 ├── docs/                            # Architecture diagrams, security, benchmarks & demo docs
-├── migrations/                      # Ordered SQL migrations (001–004) and rollbacks
+├── migrations/                      # Ordered SQL migrations (001–005) and rollbacks
 ├── scripts/                         # Connection, RLS, E2E, admin CLI, and benchmark scripts
 ├── src/
 │   ├── config.py                    # .env validation, ResourceLimitsConfig, service_role guard
@@ -52,7 +52,8 @@ Detailed documentation and Mermaid diagrams are available in:
 - [Database Design](docs/database-design.md) & [Security Architecture](docs/security-architecture.md)
 - [Performance Summary](docs/performance-summary.md) & [Complete Benchmark](docs/performance-benchmark.md)
 - [Demo Guide](docs/demo-guide.md) & [Interview Preparation](docs/interview-preparation.md)
-- [Phase 10 Final Report](docs/phase-10-final-report.md)
+- [Phase 10 Final Report](docs/phase-10-final-report.md) & [Phase 11 Performance Report](docs/phase-11-performance-report.md)
+- [Free Cloud Portfolio Deployment (Streamlit Community Cloud)](docs/streamlit-cloud-deployment.md)
 
 ## Local Installation & Setup
 
@@ -83,6 +84,7 @@ Apply the ordered, non-destructive SQL migrations in Supabase SQL Editor (or via
 2. `migrations/002_security_hardening.sql`
 3. `migrations/003_batched_ingestion.sql`
 4. `migrations/004_db_reliability.sql`
+5. `migrations/005_phase11_query_perf.sql`
 
 Verify connectivity and `pgvector` schema:
 
@@ -133,6 +135,7 @@ Open **http://localhost:8501** and follow [docs/demo-guide.md](docs/demo-guide.m
 
 # 6. Live RAG latency & memory benchmark
 .\.venv\Scripts\python.exe scripts/benchmark_rag.py
+.\.venv\Scripts\python.exe scripts/benchmark_phase11.py --mode micro
 ```
 
 ## Known Limitations

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +22,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 EXPECTED_EMBEDDING_DIMENSION = 384
 DEFAULT_MODEL_CACHE_DIR = PROJECT_ROOT / ".cache" / "models"
+DEFAULT_QUERY_CACHE_SIZE = 256
 
 
 class EmbeddingError(EmbeddingBaseError, RuntimeError):
@@ -48,6 +51,11 @@ class EmbeddingConfig:
     device: str = "cpu"
     batch_size: int = 32
     normalize_embeddings: bool = True
+    query_cache_size: int = DEFAULT_QUERY_CACHE_SIZE
+
+    def __post_init__(self) -> None:
+        if isinstance(self.query_cache_size, bool) or not isinstance(self.query_cache_size, int) or self.query_cache_size < 0:
+            raise ValueError("query_cache_size must be a non-negative integer.")
 
     @classmethod
     def from_env(cls) -> EmbeddingConfig:
@@ -55,9 +63,17 @@ class EmbeddingConfig:
         model_name = os.getenv("EMBEDDING_MODEL_NAME", DEFAULT_EMBEDDING_MODEL).strip()
         cache_raw = os.getenv("MODEL_CACHE_DIR", "").strip()
         cache_dir = Path(cache_raw) if cache_raw else DEFAULT_MODEL_CACHE_DIR
+        raw_q_cache = os.getenv("EMBEDDING_QUERY_CACHE_SIZE", "").strip()
+        query_cache_size = DEFAULT_QUERY_CACHE_SIZE
+        if raw_q_cache:
+            try:
+                query_cache_size = max(0, int(raw_q_cache))
+            except ValueError:
+                query_cache_size = DEFAULT_QUERY_CACHE_SIZE
         return cls(
             model_name=model_name or DEFAULT_EMBEDDING_MODEL,
             cache_dir=cache_dir,
+            query_cache_size=query_cache_size,
         )
 
 
@@ -108,6 +124,21 @@ class EmbeddingService:
         self.config = config or EmbeddingConfig.from_env()
         self._model_loader = model_loader or _default_model_loader
         self._model: Any | None = None
+        self._query_cache_lock = threading.RLock()
+        self._query_cache: OrderedDict[tuple[Any, ...], tuple[float, ...]] = OrderedDict()
+        self._query_cache_hits = 0
+        self._query_cache_misses = 0
+        self._resolved_cache_dir_pair: tuple[Path, str] | None = None
+
+    def _resolved_cache_dir(self) -> str:
+        """Avoid repeating filesystem `Path.resolve()` syscalls on every query cache lookup."""
+        raw = self.config.cache_dir
+        pair = self._resolved_cache_dir_pair
+        if pair is not None and pair[0] == raw:
+            return pair[1]
+        resolved = str(raw.resolve())
+        self._resolved_cache_dir_pair = (raw, resolved)
+        return resolved
 
     @property
     def expected_dimension(self) -> int:
@@ -237,8 +268,65 @@ class EmbeddingService:
             )
         return vectors
 
+    def _query_cache_key(self, normalized_query: str) -> tuple[Any, ...]:
+        """Build cache key scoped to model identity, preprocessing config, and query text."""
+        return (
+            self.config.model_name,
+            self._resolved_cache_dir(),
+            self.config.device,
+            self.config.normalize_embeddings,
+            self.config.expected_dimension,
+            normalized_query,
+        )
+
+    def get_query_cache_info(self) -> dict[str, int]:
+        """Return thread-safe query embedding LRU cache statistics."""
+        with self._query_cache_lock:
+            return {
+                "hits": self._query_cache_hits,
+                "misses": self._query_cache_misses,
+                "size": len(self._query_cache),
+                "maxsize": self.config.query_cache_size,
+            }
+
+    def clear_query_cache(self) -> None:
+        """Clear cached query embeddings and reset hit/miss counters."""
+        with self._query_cache_lock:
+            self._query_cache.clear()
+            self._query_cache_hits = 0
+            self._query_cache_misses = 0
+
     def embed_query(self, query: str) -> list[float]:
-        """Generate a normalized 384-dimensional embedding for a single user question."""
+        """Generate (or return LRU-cached) normalized 384-d embedding for a single query.
+
+        Document batch embeddings (`embed_texts`) never populate or evict this cache.
+        Internally stores immutable float tuples and returns a fresh list copy so callers
+        cannot mutate cached vectors.
+        """
         if not isinstance(query, str) or not query.strip():
             raise EmptyEmbeddingInputError("Cannot generate embedding for an empty query.")
-        return self.embed_texts([query.strip()])[0]
+
+        normalized_query = query.strip()
+        maxsize = self.config.query_cache_size
+        if maxsize <= 0:
+            return self.embed_texts([normalized_query])[0]
+
+        cache_key = self._query_cache_key(normalized_query)
+        with self._query_cache_lock:
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                self._query_cache.move_to_end(cache_key)
+                self._query_cache_hits += 1
+                return list(cached)
+            self._query_cache_misses += 1
+
+        # Compute outside lock; exceptions are never cached.
+        vector = tuple(self.embed_texts([normalized_query])[0])
+
+        with self._query_cache_lock:
+            self._query_cache[cache_key] = vector
+            self._query_cache.move_to_end(cache_key)
+            while len(self._query_cache) > maxsize:
+                self._query_cache.popitem(last=False)
+
+        return list(vector)

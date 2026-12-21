@@ -53,4 +53,4 @@ flowchart LR
 5. **Prompt Injection & Leakage Guards:** `inspect_user_query()` blocks override directives and delimiter spoofing; `sanitize_untrusted_chunk()` neutralizes single-line and multi-line split injections; `contains_system_leakage()` blocks leaked internal markers; `_validate_answer_and_citations()` rejects fabricated citations.
 6. **Secret Redaction:** `SensitiveDataFilter` scrubs JWTs, Bearer tokens, and secret key-value pairs from logs; `SupabaseConfig.__str__` and `AuthSession.__str__` mask sensitive fields.
 
-For detailed audit findings and SQL verification, see [docs/security-audit.md](security-audit.md) and [docs/authentication-security.md](authentication-security.md).
+For detailed audit findings and SQL verification, see [docs/security-audit.md](security-audit.md), [docs/authentication-security.md](authentication-security.md), and [docs/phase-11-performance-report.md](phase-11-performance-report.md) (Phase 11 TTL token-fingerprint binding, non-cached retrieval security rationale, and live RLS verification).
