@@ -104,6 +104,31 @@ class TestCloudLLMProviders(unittest.TestCase):
         with self.assertRaises(OllamaUnavailableError):
             svc.generate_chat("sys", "question")
 
+    def test_groq_gpt_oss_sets_reasoning_effort_and_retries_empty_content(self) -> None:
+        cfg = CloudLLMConfig(
+            provider="groq",
+            base_url="https://api.groq.com/openai/v1",
+            model_name="openai/gpt-oss-20b",
+            api_key="gsk_secret",
+        )
+        http = MagicMock(spec=requests.Session)
+        http.post.side_effect = [
+            _mock_resp(200, {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}),
+            _mock_resp(
+                200,
+                {"choices": [{"finish_reason": "stop", "message": {"content": "Recovered answer [S1]."}}]},
+            ),
+        ]
+        svc = GroqService(cfg, http_session=http)
+        text, _ = svc.generate_chat("sys", "question")
+        self.assertEqual(text, "Recovered answer [S1].")
+        self.assertEqual(http.post.call_count, 2)
+        first_body = http.post.call_args_list[0].kwargs["json"]
+        retry_body = http.post.call_args_list[1].kwargs["json"]
+        self.assertEqual(first_body["reasoning_effort"], "low")
+        self.assertGreaterEqual(first_body["max_tokens"], 1024)
+        self.assertGreaterEqual(retry_body["max_tokens"], 2048)
+
     def test_gemini_uses_header_api_key_and_handles_errors(self) -> None:
         cfg = CloudLLMConfig(
             provider="gemini",

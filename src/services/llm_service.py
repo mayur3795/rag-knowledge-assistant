@@ -38,7 +38,7 @@ DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_CLOUD_TIMEOUT_SECONDS = 30.0
-DEFAULT_CLOUD_MAX_TOKENS = 400
+DEFAULT_CLOUD_MAX_TOKENS = 1024
 SUPPORTED_LLM_PROVIDERS: frozenset[str] = frozenset({"ollama", "groq", "gemini"})
 
 
@@ -591,6 +591,8 @@ class GroqService:
         if not isinstance(user_prompt, str) or not user_prompt.strip():
             raise OllamaGenerationError("User prompt cannot be empty.")
         cid = generate_correlation_id()
+        is_gpt_oss = "gpt-oss" in self.config.model_name.lower()
+        base_max_tokens = max(self.config.max_tokens, 1024) if is_gpt_oss else self.config.max_tokens
         payload: dict[str, Any] = {
             "model": self.config.model_name,
             "messages": [
@@ -598,83 +600,112 @@ class GroqService:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
+            "max_tokens": base_max_tokens,
         }
+        if is_gpt_oss:
+            # Keep internal reasoning concise so final answer content is always populated quickly.
+            payload["reasoning_effort"] = "low"
+
         started = time.perf_counter()
 
-        def _post() -> requests.Response:
-            return self._session.post(
-                f"{self.config.base_url}/chat/completions",
-                headers=self._headers(),
-                json=payload,
-                timeout=self.config.timeout_seconds,
-            )
+        def _send(req_payload: dict[str, Any]) -> requests.Response:
+            def _post() -> requests.Response:
+                return self._session.post(
+                    f"{self.config.base_url}/chat/completions",
+                    headers=self._headers(),
+                    json=req_payload,
+                    timeout=self.config.timeout_seconds,
+                )
 
-        try:
-            resp = execute_with_retry(
-                "groq_generate_chat",
-                _post,
-                idempotent=True,
-                should_retry_result=lambda r: is_transient_http_status(r.status_code),
+            try:
+                return execute_with_retry(
+                    "groq_generate_chat",
+                    _post,
+                    idempotent=True,
+                    should_retry_result=lambda r: is_transient_http_status(r.status_code),
+                )
+            except requests.Timeout as exc:
+                logger.warning("Groq request timed out [cid=%s model=%s].", cid, self.config.model_name)
+                raise OllamaTimeoutError(
+                    f"Groq request timed out after {self.config.timeout_seconds:.0f}s.",
+                    operation="groq_generate_chat",
+                    correlation_id=cid,
+                    retryable=True,
+                ) from exc
+            except requests.RequestException as exc:
+                logger.warning("Groq API unreachable [cid=%s type=%s].", cid, type(exc).__name__)
+                raise OllamaUnavailableError(
+                    "Unable to reach Groq API right now. Please try again shortly.",
+                    operation="groq_generate_chat",
+                    correlation_id=cid,
+                    retryable=True,
+                ) from exc
+
+        resp = _send(payload)
+        if resp.status_code == 400 and "reasoning_effort" in payload:
+            # Fallback if a Groq model variant rejects the optional reasoning_effort field.
+            payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
+            resp = _send(payload)
+
+        def _parse_content(r: requests.Response) -> tuple[str, str]:
+            if r.status_code == 404:
+                raise OllamaModelNotFoundError(
+                    f"Groq model '{self.config.model_name}' was not found.",
+                    operation="groq_generate_chat",
+                    correlation_id=cid,
+                    http_status=404,
+                )
+            if r.status_code == 429:
+                raise OllamaGenerationError(
+                    "Groq free-tier rate limit reached. Please wait a moment and try again.",
+                    operation="groq_generate_chat",
+                    correlation_id=cid,
+                    http_status=429,
+                    retryable=True,
+                )
+            if r.status_code >= 400:
+                raise OllamaGenerationError(
+                    f"Groq generation failed with HTTP {r.status_code}.",
+                    operation="groq_generate_chat",
+                    correlation_id=cid,
+                    http_status=r.status_code,
+                )
+            try:
+                data = r.json()
+                choice = data["choices"][0]
+                finish_reason = str(choice.get("finish_reason") or "")
+                raw_content = choice["message"].get("content")
+                content = raw_content if isinstance(raw_content, str) else ""
+                return content.strip(), finish_reason
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise OllamaGenerationError(
+                    "Unexpected response payload received from Groq API.",
+                    operation="groq_generate_chat",
+                    correlation_id=cid,
+                ) from exc
+
+        content, finish_reason = _parse_content(resp)
+        if not content:
+            logger.warning(
+                "Groq returned empty content [cid=%s model=%s finish_reason=%s]; retrying once with larger budget.",
+                cid,
+                self.config.model_name,
+                finish_reason or "unknown",
             )
-        except requests.Timeout as exc:
-            logger.warning("Groq request timed out [cid=%s model=%s].", cid, self.config.model_name)
-            raise OllamaTimeoutError(
-                f"Groq request timed out after {self.config.timeout_seconds:.0f}s.",
-                operation="groq_generate_chat",
-                correlation_id=cid,
-                retryable=True,
-            ) from exc
-        except requests.RequestException as exc:
-            logger.warning("Groq API unreachable [cid=%s type=%s].", cid, type(exc).__name__)
-            raise OllamaUnavailableError(
-                "Unable to reach Groq API right now. Please try again shortly.",
-                operation="groq_generate_chat",
-                correlation_id=cid,
-                retryable=True,
-            ) from exc
+            retry_payload = {**payload, "max_tokens": max(int(payload["max_tokens"]) * 2, 2048)}
+            resp = _send(retry_payload)
+            content, finish_reason = _parse_content(resp)
 
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        if resp.status_code == 404:
-            raise OllamaModelNotFoundError(
-                f"Groq model '{self.config.model_name}' was not found.",
-                operation="groq_generate_chat",
-                correlation_id=cid,
-                http_status=404,
-            )
-        if resp.status_code == 429:
+        if not content:
             raise OllamaGenerationError(
-                "Groq free-tier rate limit reached. Please wait a moment and try again.",
+                "Groq returned an empty response. Please try asking again.",
                 operation="groq_generate_chat",
                 correlation_id=cid,
-                http_status=429,
                 retryable=True,
             )
-        if resp.status_code >= 400:
-            raise OllamaGenerationError(
-                f"Groq generation failed with HTTP {resp.status_code}.",
-                operation="groq_generate_chat",
-                correlation_id=cid,
-                http_status=resp.status_code,
-            )
-
-        try:
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise OllamaGenerationError(
-                "Unexpected response payload received from Groq API.",
-                operation="groq_generate_chat",
-                correlation_id=cid,
-            ) from exc
-        if not isinstance(content, str) or not content.strip():
-            raise OllamaGenerationError(
-                "Groq returned an empty response.",
-                operation="groq_generate_chat",
-                correlation_id=cid,
-            )
         logger.info("Groq generated response [cid=%s model=%s latency_ms=%.1f].", cid, self.config.model_name, latency_ms)
-        return content.strip(), latency_ms
+        return content, latency_ms
 
 
 class GeminiService:

@@ -626,8 +626,9 @@ def _render_chat_tab(
     rag_service: RagService,
     session: AuthSession,
     has_documents: bool,
+    pending_query: str | None = None,
 ) -> None:
-    """Render the user-isolated grounded RAG Q&A chat interface."""
+    """Render the user-isolated grounded RAG Q&A chat history and handle submitted queries."""
     if "chat_messages" not in st.session_state:
         st.session_state["chat_messages"] = []
 
@@ -656,11 +657,10 @@ def _render_chat_tab(
                 if msg.get("metrics"):
                     st.caption(msg["metrics"])
 
-    user_query = st.chat_input("Ask a question about your uploaded documents...")
-    if user_query is None:
+    if pending_query is None:
         return
 
-    cleaned_query = user_query.strip()
+    cleaned_query = pending_query.strip()
     if not cleaned_query:
         st.warning("Please enter a non-empty question.")
         return
@@ -960,6 +960,9 @@ def main() -> None:
         and active_session.profile.is_active
     )
 
+    # Render chat input outside st.tabs so Streamlit pins it cleanly at the bottom of the screen.
+    submitted_query = st.chat_input("Ask a question about your uploaded documents...")
+
     if is_admin:
         chat_tab, upload_tab, admin_tab = st.tabs(
             ["Ask Questions", "Upload & Manage Documents", "Admin Panel"]
@@ -977,6 +980,7 @@ def main() -> None:
             rag_service,
             active_session,
             has_documents=len(documents) > 0,
+            pending_query=submitted_query,
         )
 
 
