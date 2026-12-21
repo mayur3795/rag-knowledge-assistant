@@ -360,6 +360,50 @@ class DocumentRepository:
             return None
         return _row_to_record(rows[0])
 
+    def get_document_chunks(
+        self,
+        auth_session: AuthSession | None,
+        document_id: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch ordered chunks for a caller-owned document under strict RLS (no embeddings)."""
+        session = _require_valid_session(auth_session)
+        clean_id = _validate_uuid(document_id)
+
+        try:
+            rows = self._rest.request(
+                session.access_token,
+                "GET",
+                "document_chunks",
+                params={
+                    "document_id": f"eq.{clean_id}",
+                    "select": "chunk_index,content,page_number,metadata",
+                    "order": "chunk_index.asc",
+                    "limit": "2000",
+                },
+            )
+        except (AuthenticationError, AuthorizationError, DatabaseError):
+            raise
+        except RuntimeError as exc:
+            cid = generate_correlation_id()
+            raise DocumentPersistenceError(
+                f"Failed to retrieve document chunks ({type(exc).__name__}).",
+                operation="get_document_chunks",
+                correlation_id=cid,
+            ) from exc
+
+        if not isinstance(rows, list):
+            return []
+        return [
+            {
+                "chunk_index": int(r.get("chunk_index", 0)),
+                "content": str(r.get("content", "")),
+                "page_number": int(r["page_number"]) if r.get("page_number") is not None else None,
+                "metadata": dict(r["metadata"]) if isinstance(r.get("metadata"), dict) else {},
+            }
+            for r in rows
+            if isinstance(r, dict)
+        ]
+
     def delete_document(
         self,
         auth_session: AuthSession | None,

@@ -562,6 +562,58 @@ class TestStreamlitAppUI(unittest.TestCase):
         store.delete_thread("user-a", t3)
         self.assertIsNone(store.get_messages("user-a", t3))
 
+    def test_source_viewer_url_and_authenticated_highlighted_view(self) -> None:
+        from app import _build_source_viewer_url
+
+        doc_id = "77777777-7777-7777-7777-777777777777"
+        url = _build_source_viewer_url(doc_id, 1, 2)
+        self.assertEqual(url, f"?doc={doc_id}&chunk=1&page=2")
+        self.assertIsNone(_build_source_viewer_url(None, 0, 1))
+
+        session_a = _make_session("user-a", "alice@example.com")
+        doc_a = DocumentRecord(
+            id=doc_id,
+            file_name="company_policy.pdf",
+            file_type="pdf",
+            file_size=2048,
+            status="completed",
+            created_at=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
+            chunk_count=2,
+        )
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = [doc_a]
+        mock_ingestion.get_user_document.return_value = doc_a
+        mock_ingestion.get_user_document_chunks.return_value = [
+            {"chunk_index": 0, "content": "Line one\nLine two", "page_number": 1, "metadata": {"page_numbers": [1]}},
+            {"chunk_index": 1, "content": "PTO is <script>alert(1)</script> 20 days", "page_number": 2, "metadata": {"page_numbers": [2]}},
+        ]
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+            patch("streamlit.components.v1.html") as mock_html,
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.query_params["doc"] = doc_id
+            at.query_params["chunk"] = "1"
+            at.query_params["page"] = "2"
+            at.run(timeout=15)
+
+        self.assertFalse(at.exception)
+        self.assertTrue(any("Source Document: company_policy.pdf" in s.value for s in at.subheader))
+        rendered_md = "\n".join(m.value for m in at.markdown)
+        self.assertIn("mka-target-chunk", rendered_md)
+        self.assertIn("CITED SOURCE", rendered_md)
+        self.assertIn("L3", rendered_md)
+        self.assertNotIn("<script>alert(1)</script>", rendered_md)
+        self.assertTrue(mock_html.called)
+        self.assertIn("scrollIntoView", str(mock_html.call_args.args[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

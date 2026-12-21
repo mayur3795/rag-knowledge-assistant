@@ -100,6 +100,17 @@ class IngestionService:
         valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
         return self.repository.get_document(valid_session, document_id)
 
+    def get_user_document_chunks(
+        self,
+        auth_session: AuthSession | None,
+        document_id: str,
+        *,
+        verify_remote: bool = True,
+    ) -> list[dict]:
+        """Return ordered chunks for a document if owned by the authenticated user (RLS)."""
+        valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
+        return self.repository.get_document_chunks(valid_session, document_id)
+
     def delete_user_document(
         self,
         auth_session: AuthSession | None,

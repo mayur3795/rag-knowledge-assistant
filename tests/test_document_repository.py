@@ -261,6 +261,28 @@ class TestDocumentRepository(unittest.TestCase):
         with self.assertRaises(AccountDisabledError):
             repo.find_completed_document(_make_session(active=False), "report.pdf", 4096)
 
+    def test_get_document_chunks_rls_and_validation(self) -> None:
+        doc_uuid = "66666666-6666-6666-6666-666666666666"
+        mock_rest = MagicMock()
+        mock_rest.request.return_value = [
+            {"chunk_index": 0, "content": "Line A\nLine B", "page_number": 1, "metadata": {"page_numbers": [1]}},
+            {"chunk_index": 1, "content": "Line C", "page_number": 2, "metadata": {"page_numbers": [2]}},
+        ]
+        repo = DocumentRepository(rest_client=mock_rest)
+        sess = _make_session()
+        chunks = repo.get_document_chunks(sess, doc_uuid)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0]["chunk_index"], 0)
+        call_params = mock_rest.request.call_args.kwargs["params"]
+        self.assertEqual(call_params["document_id"], f"eq.{doc_uuid}")
+        self.assertEqual(call_params["order"], "chunk_index.asc")
+        self.assertNotIn("embedding", call_params["select"])
+
+        with self.assertRaises(DocumentPersistenceError):
+            repo.get_document_chunks(sess, "not-a-uuid")
+        with self.assertRaises(AuthenticationError):
+            repo.get_document_chunks(None, doc_uuid)
+
 
 if __name__ == "__main__":
     unittest.main()

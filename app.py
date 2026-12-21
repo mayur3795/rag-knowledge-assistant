@@ -10,9 +10,11 @@ import os
 import secrets
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -171,6 +173,58 @@ _CUSTOM_CSS = """
     font-size: 0.8rem;
     color: #94A3B8;
     line-height: 1.4;
+  }
+  .mka-source-link {
+    display: inline-block;
+    float: right;
+    padding: 0.08rem 0.55rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.22);
+    border: 1px solid rgba(99, 102, 241, 0.5);
+    color: #E0E7FF !important;
+    text-decoration: none !important;
+  }
+  .mka-source-link:hover {
+    background: rgba(99, 102, 241, 0.4);
+    color: #FFFFFF !important;
+  }
+  .mka-viewer-chunk {
+    padding: 0.75rem 0.9rem;
+    margin-bottom: 0.75rem;
+    border-radius: 0.55rem;
+    background: rgba(17, 26, 46, 0.8);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+  }
+  .mka-viewer-chunk-target {
+    background: rgba(99, 102, 241, 0.14);
+    border: 1px solid #6366F1;
+    border-left: 4px solid #6366F1;
+    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.18);
+  }
+  .mka-viewer-meta {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: #A5B4FC;
+    margin-bottom: 0.4rem;
+  }
+  .mka-viewer-line {
+    display: flex;
+    gap: 0.75rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: #E2E8F0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .mka-viewer-ln {
+    min-width: 2.8rem;
+    text-align: right;
+    color: #64748B;
+    user-select: none;
+    flex-shrink: 0;
   }
   .mka-metrics-line {
     font-size: 0.75rem;
@@ -866,8 +920,24 @@ def _render_ingested_documents(
     return documents
 
 
+def _build_source_viewer_url(
+    document_id: str | None,
+    chunk_index: int | None,
+    page_number: int | None,
+) -> str | None:
+    """Build a safe relative query-param URL opening the RLS-enforced source viewer."""
+    if not document_id or not isinstance(document_id, str):
+        return None
+    params: dict[str, str] = {"doc": document_id.strip()}
+    if isinstance(chunk_index, int) and not isinstance(chunk_index, bool) and chunk_index >= 0:
+        params["chunk"] = str(chunk_index)
+    if isinstance(page_number, int) and not isinstance(page_number, bool) and page_number > 0:
+        params["page"] = str(page_number)
+    return "?" + urlencode(params)
+
+
 def _render_citations(citations: list[dict[str, Any]]) -> None:
-    """Render verified source citations under an assistant response."""
+    """Render verified source citations with clickable new-tab Source Viewer links."""
     if not citations:
         return
 
@@ -876,14 +946,136 @@ def _render_citations(citations: list[dict[str, Any]]) -> None:
             safe_id = html.escape(str(cite["citation_id"]), quote=True)
             safe_label = html.escape(str(cite["label"]), quote=True)
             safe_excerpt = html.escape(str(cite["excerpt"]), quote=True)
+            viewer_url = _build_source_viewer_url(
+                cite.get("document_id"),
+                cite.get("chunk_index"),
+                cite.get("page_number"),
+            )
+            link_html = (
+                f'<a class="mka-source-link" href="{html.escape(viewer_url, quote=True)}" '
+                f'target="_blank" rel="noopener noreferrer">Open Source ↗</a>'
+                if viewer_url
+                else ""
+            )
             st.markdown(
                 f'<div class="mka-source-card">'
-                f'<div class="mka-source-head">[{safe_id}] {safe_label}'
+                f'<div class="mka-source-head">{link_html}[{safe_id}] {safe_label}'
                 f'<span class="mka-sim-pill">{cite["similarity"]:.2f} match</span></div>'
                 f'<div class="mka-source-excerpt">{safe_excerpt}</div>'
                 f"</div>",
                 unsafe_allow_html=True,
             )
+
+
+def _render_source_viewer(
+    ingestion_service: IngestionService,
+    session: AuthSession,
+    raw_doc_id: str,
+    raw_chunk: str | None = None,
+    raw_page: str | None = None,
+) -> None:
+    """Render an authenticated, RLS-enforced chunk & line viewer with auto-scroll to target."""
+    if st.button("← Back to Assistant", key="viewer_back_btn"):
+        st.query_params.clear()
+        st.rerun()
+
+    try:
+        clean_doc_id = str(uuid.UUID(raw_doc_id.strip()))
+    except (ValueError, AttributeError):
+        st.warning("Invalid source document reference.")
+        return
+
+    target_chunk: int | None = None
+    if raw_chunk is not None and str(raw_chunk).strip().isdigit():
+        target_chunk = int(str(raw_chunk).strip())
+    target_page: int | None = None
+    if raw_page is not None and str(raw_page).strip().isdigit():
+        target_page = int(str(raw_page).strip())
+
+    try:
+        doc = ingestion_service.get_user_document(session, clean_doc_id, verify_remote=False)
+        chunks = ingestion_service.get_user_document_chunks(session, clean_doc_id, verify_remote=False) if doc else []
+    except (AuthenticationError, AuthorizationError, AccountDisabledError) as exc:
+        _reset_user_session_data(clear_auth=True)
+        st.session_state["auth_notice"] = str(exc)
+        st.rerun()
+        return
+    except DatabaseError as exc:
+        st.error(format_safe_user_error(exc, default_message="Unable to load source document."))
+        return
+
+    if doc is None or not chunks:
+        st.warning("Document not found or you do not have permission to view it.")
+        return
+
+    target_desc = []
+    if target_page is not None:
+        target_desc.append(f"Page {target_page}")
+    if target_chunk is not None:
+        target_desc.append(f"Chunk {target_chunk}")
+    st.subheader(f"Source Document: {doc.file_name}")
+    badge_txt = f"Highlighted target: {', '.join(target_desc)}" if target_desc else "Full indexed text"
+    st.caption(f"{doc.file_type.upper()} • {_format_file_size(doc.file_size)} • {len(chunks)} chunks • {badge_txt}")
+    st.info(
+        "Displayed from your private indexed chunks with sequential line numbers (RLS-enforced). "
+        "Original uploaded binary files are not stored on the server."
+    )
+
+    line_counter = 1
+    scrolled_anchor = False
+    for ch in chunks:
+        c_idx = int(ch["chunk_index"])
+        p_num = ch.get("page_number")
+        meta = ch.get("metadata") or {}
+        pages = meta.get("page_numbers") if isinstance(meta, dict) else None
+        if isinstance(pages, list) and len(pages) > 1:
+            page_label = f"Pages {pages[0]}-{pages[-1]}"
+        elif isinstance(pages, list) and len(pages) == 1:
+            page_label = f"Page {pages[0]}"
+        elif p_num is not None:
+            page_label = f"Page {p_num}"
+        else:
+            page_label = "Text Document"
+
+        lines = str(ch.get("content", "")).splitlines() or [""]
+        start_line = line_counter
+        end_line = line_counter + len(lines) - 1
+        line_counter = end_line + 1
+
+        is_target = (target_chunk is not None and c_idx == target_chunk) or (
+            target_chunk is None and target_page is not None and p_num == target_page
+        )
+        anchor_attr = ' id="mka-target-chunk"' if (is_target and not scrolled_anchor) else ""
+        if is_target and not scrolled_anchor:
+            scrolled_anchor = True
+        cls = "mka-viewer-chunk mka-viewer-chunk-target" if is_target else "mka-viewer-chunk"
+        target_pill = ' &nbsp; <span class="mka-sim-pill">CITED SOURCE</span>' if is_target else ""
+        line_html = "".join(
+            f'<div class="mka-viewer-line">'
+            f'<span class="mka-viewer-ln">L{start_line + offset}</span>'
+            f'<span>{html.escape(line, quote=True) or "&nbsp;"}</span>'
+            f"</div>"
+            for offset, line in enumerate(lines)
+        )
+        st.markdown(
+            f'<div{anchor_attr} class="{cls}">'
+            f'<div class="mka-viewer-meta">{html.escape(page_label, quote=True)} • '
+            f'Chunk {c_idx} • Lines L{start_line}–L{end_line}{target_pill}</div>'
+            f"{line_html}</div>",
+            unsafe_allow_html=True,
+        )
+
+    if scrolled_anchor:
+        components.html(
+            "<script>"
+            "(function(){setTimeout(function(){try{"
+            "var el=window.parent.document.getElementById('mka-target-chunk');"
+            "if(el){el.scrollIntoView({behavior:'smooth',block:'center'});}"
+            "}catch(e){}},200);})();"
+            "</script>",
+            height=0,
+            width=0,
+        )
 
 
 def _render_sidebar(
@@ -1086,6 +1278,9 @@ def _render_chat_tab(
                 "label": c.format_label(),
                 "similarity": c.similarity,
                 "excerpt": c.excerpt,
+                "document_id": c.document_id,
+                "chunk_index": c.chunk_index,
+                "page_number": c.page_number,
             }
             for c in response.citations
         ]
@@ -1417,6 +1612,18 @@ def main() -> None:
     )
 
     _render_sidebar(auth_service, rag_service, active_session, documents=documents)
+
+    # Authenticated, RLS-enforced Source Document Viewer opened in a new tab from citations.
+    viewer_doc_id = st.query_params.get("doc")
+    if isinstance(viewer_doc_id, str) and viewer_doc_id.strip():
+        _render_source_viewer(
+            ingestion_service,
+            active_session,
+            viewer_doc_id,
+            raw_chunk=st.query_params.get("chunk"),
+            raw_page=st.query_params.get("page"),
+        )
+        return
 
     is_admin = (
         active_session.profile is not None
