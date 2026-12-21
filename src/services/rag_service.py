@@ -94,7 +94,13 @@ TRUSTED_SYSTEM_PROMPT = (
     "5. If the retrieved documents do not contain enough information to answer, "
     f'respond with exactly: "{INSUFFICIENT_CONTEXT_ANSWER}"\n'
     "6. Cite supporting facts inline using ONLY the exact source IDs provided "
-    "(e.g., [S1], [S2]). Never invent filenames, page numbers, or source IDs."
+    "(e.g., [S1], [S2]). Never invent filenames, page numbers, or source IDs.\n"
+    "7. Format answers clearly like a concise engineering brief (do not invent facts):\n"
+    "   - Start with a direct 1-2 sentence summary, **bolding** key numbers, limits, SLAs, or terms.\n"
+    "   - Use concise bullet points for multiple facts, rules, or features.\n"
+    "   - Use numbered steps (1., 2., 3.) when describing workflows or procedures.\n"
+    "   - Use a compact Markdown table when comparing two items, editions, or targets.\n"
+    "   - Keep inline source tags like [S1] directly beside each supported claim."
 )
 
 
@@ -443,7 +449,8 @@ class RagService:
             f"{context_xml}\n\n"
             f"<user_question>\n{cleaned_query}\n</user_question>\n\n"
             "Answer the user question using ONLY the facts in <retrieved_documents>. "
-            "Include inline source tags like [S1] for cited facts."
+            "Format the response cleanly in Markdown (lead with a brief direct answer with **bold** key values, "
+            "then use bullets, numbered steps, or a compact table where appropriate) and include inline source tags like [S1]."
         )
 
         try:

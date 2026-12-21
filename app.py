@@ -173,6 +173,39 @@ _CUSTOM_CSS = """
     color: #94A3B8;
     margin-top: 0.25rem;
   }
+  [data-testid="stChatMessage"] p {
+    line-height: 1.58;
+  }
+  [data-testid="stChatMessage"] ul,
+  [data-testid="stChatMessage"] ol {
+    margin-top: 0.25rem;
+    margin-bottom: 0.55rem;
+    padding-left: 1.35rem;
+  }
+  [data-testid="stChatMessage"] li {
+    margin-bottom: 0.28rem;
+    line-height: 1.52;
+  }
+  [data-testid="stChatMessage"] table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.5rem 0 0.7rem 0;
+    font-size: 0.88rem;
+  }
+  [data-testid="stChatMessage"] th,
+  [data-testid="stChatMessage"] td {
+    padding: 0.45rem 0.65rem;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    text-align: left;
+  }
+  [data-testid="stChatMessage"] th {
+    background: rgba(99, 102, 241, 0.16);
+    color: #E2E8F0;
+    font-weight: 600;
+  }
+  [data-testid="stChatMessage"] tr:nth-child(even) td {
+    background: rgba(30, 41, 59, 0.35);
+  }
   .mka-auth-note {
     font-size: 0.86rem;
     color: #94A3B8;
