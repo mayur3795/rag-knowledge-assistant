@@ -212,7 +212,16 @@ class RagService:
         lowered = cleaned_answer.lower()
 
         if any(phrase in lowered for phrase in _NO_ANSWER_PHRASES):
-            return INSUFFICIENT_CONTEXT_ANSWER, [], [], False
+            # Keep genuine multi-part answers when another sentence provides cited grounded facts.
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned_answer) if s.strip()]
+            has_grounded_fact_sentence = any(
+                bool(_SOURCE_TAG_RE.search(s))
+                and len(_SOURCE_TAG_RE.sub("", s).strip(" .,:;!?")) >= 15
+                and not any(phrase in s.lower() for phrase in _NO_ANSWER_PHRASES)
+                for s in sentences
+            )
+            if not has_grounded_fact_sentence:
+                return INSUFFICIENT_CONTEXT_ANSWER, [], [], False
 
         invalid_citations: list[str] = []
         cited_ids_in_order: list[str] = []

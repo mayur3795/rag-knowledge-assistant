@@ -333,6 +333,29 @@ class TestRagService(unittest.TestCase):
         mock_auth.validate_session.assert_called_once_with(sess, verify_remote=False)
         self.assertIs(mock_ret.retrieve.call_args.kwargs["verify_remote"], False)
 
+    def test_partial_grounded_answer_with_missing_subquestion_preserved(self) -> None:
+        mock_ret = MagicMock()
+        mock_ret.retrieve.return_value = RetrievalResponse(
+            query="What is annual PTO and the meal reimbursement cap?",
+            results=[_chunk("d1", "company_policy.pdf", 0, "Employees accrue 20 days of annual PTO.")],
+            top_k=3,
+            similarity_threshold=0.35,
+            duration_seconds=0.02,
+        )
+        llm = _mock_llm(
+            "Full-time employees accrue 20 days of annual PTO [S1]. "
+            "The provided information does not contain details about the meal reimbursement cap."
+        )
+        svc = RagService(retrieval_service=mock_ret, llm_service=llm, auth_validator=_pass_auth)
+        res = svc.answer_question(
+            "What is annual PTO and the meal reimbursement cap?",
+            auth_session=_make_session(),
+        )
+        self.assertEqual(res.status, "success")
+        self.assertTrue(res.has_sufficient_context)
+        self.assertIn("20 days of annual PTO [S1]", res.answer)
+        self.assertEqual(len(res.citations), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
