@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import os
@@ -92,6 +93,112 @@ def _load_streamlit_secrets_into_env() -> None:
             continue
         if val is not None and str(val).strip():
             os.environ[key] = str(val).strip()
+
+
+_CUSTOM_CSS = """
+<style>
+  .block-container {
+    max-width: 960px;
+    padding-top: 1.75rem;
+    padding-bottom: 4.5rem;
+  }
+  .mka-hero-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin: 0.25rem 0 1rem 0;
+  }
+  .mka-badge {
+    display: inline-block;
+    padding: 0.22rem 0.65rem;
+    font-size: 0.78rem;
+    font-weight: 500;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.14);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    color: #C7D2FE;
+  }
+  .mka-badge-green {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: #A7F3D0;
+  }
+  .mka-role-pill {
+    display: inline-block;
+    padding: 0.12rem 0.5rem;
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(99, 102, 241, 0.4);
+    color: #E0E7FF;
+  }
+  .mka-role-admin {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #FDE68A;
+  }
+  .mka-source-card {
+    padding: 0.55rem 0.8rem;
+    margin-bottom: 0.45rem;
+    border-radius: 0.5rem;
+    background: rgba(30, 41, 59, 0.55);
+    border-left: 3px solid #6366F1;
+  }
+  .mka-source-head {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: #E2E8F0;
+    margin-bottom: 0.2rem;
+  }
+  .mka-sim-pill {
+    display: inline-block;
+    padding: 0.05rem 0.45rem;
+    margin-left: 0.35rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.18);
+    color: #6EE7B7;
+  }
+  .mka-source-excerpt {
+    font-size: 0.8rem;
+    color: #94A3B8;
+    line-height: 1.4;
+  }
+  .mka-metrics-line {
+    font-size: 0.75rem;
+    color: #94A3B8;
+    margin-top: 0.25rem;
+  }
+  .mka-auth-note {
+    font-size: 0.86rem;
+    color: #94A3B8;
+    margin-bottom: 0.65rem;
+  }
+</style>
+"""
+
+
+def _inject_custom_styles() -> None:
+    """Apply lightweight theme polish for portfolio-grade readability and layout."""
+    st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
+
+
+def _render_hero_badges(provider_label: str | None = None) -> None:
+    """Render compact architecture stack pills under the main title."""
+    llm_pill = f"{provider_label} LLM" if provider_label else "Configurable LLM"
+    st.markdown(
+        '<div class="mka-hero-badges">'
+        '<span class="mka-badge mka-badge-green">Multi-User RLS</span>'
+        '<span class="mka-badge">all-MiniLM-L6-v2 (384-d)</span>'
+        '<span class="mka-badge">pgvector HNSW</span>'
+        f'<span class="mka-badge">{llm_pill}</span>'
+        '<span class="mka-badge">Verified Citations</span>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def _format_file_size(num_bytes: int | None) -> str:
@@ -365,7 +472,15 @@ def _render_auth_screen(auth_service: AuthService) -> None:
     if st.session_state.get("auth_notice"):
         st.warning(st.session_state.pop("auth_notice"))
 
-    signin_tab, signup_tab, reset_tab = st.tabs(["Sign In", "Sign Up", "Reset Password"])
+    with st.container(border=True):
+        st.markdown(
+            '<div class="mka-auth-note">'
+            "Sign in to access your private workspace, upload PDF or TXT files, "
+            "and ask grounded questions with verified source citations."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        signin_tab, signup_tab, reset_tab = st.tabs(["Sign In", "Sign Up", "Reset Password"])
 
     with signin_tab:
         with st.form("signin_form", clear_on_submit=False):
@@ -495,6 +610,13 @@ def _render_ingested_documents(
         st.info("You have not uploaded any documents yet.")
         return []
 
+    total_chunks = sum(int(d.chunk_count or 0) for d in documents)
+    total_bytes = sum(int(d.file_size or 0) for d in documents)
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Documents", len(documents))
+    k2.metric("Indexed Chunks", total_chunks)
+    k3.metric("Total Storage", _format_file_size(total_bytes))
+
     rows = [
         {
             "Document Name": doc.file_name,
@@ -553,49 +675,61 @@ def _render_citations(citations: list[dict[str, Any]]) -> None:
     if not citations:
         return
 
-    with st.expander(f"Sources ({len(citations)})", expanded=True):
+    with st.expander(f"Verified Sources ({len(citations)})", expanded=True):
         for cite in citations:
+            safe_id = html.escape(str(cite["citation_id"]), quote=True)
+            safe_label = html.escape(str(cite["label"]), quote=True)
+            safe_excerpt = html.escape(str(cite["excerpt"]), quote=True)
             st.markdown(
-                f"**[{cite['citation_id']}] {cite['label']}** — "
-                f"Similarity: `{cite['similarity']:.2f}`"
+                f'<div class="mka-source-card">'
+                f'<div class="mka-source-head">[{safe_id}] {safe_label}'
+                f'<span class="mka-sim-pill">{cite["similarity"]:.2f} match</span></div>'
+                f'<div class="mka-source-excerpt">{safe_excerpt}</div>'
+                f"</div>",
+                unsafe_allow_html=True,
             )
-            st.caption(cite["excerpt"])
 
 
 def _render_sidebar(
     auth_service: AuthService,
     rag_service: RagService,
     session: AuthSession,
+    documents: list[DocumentRecord] | None = None,
 ) -> None:
-    """Render authenticated user info, sign-out control, and local model status."""
+    """Render authenticated user info, workspace snapshot, sign-out, and model status."""
     role = session.profile.role if session.profile else "user"
+    role_cls = "mka-role-pill mka-role-admin" if role == "admin" else "mka-role-pill"
     display_name = session.profile.full_name if session.profile and session.profile.full_name else session.email
 
     with st.sidebar:
-        st.header("Account")
-        st.write(f"**User:** `{display_name}`")
-        st.caption(f"Email: `{session.email}` | Role: `{role}`")
+        with st.container(border=True):
+            safe_name = html.escape(display_name, quote=True)
+            st.markdown(f"**{safe_name}** &nbsp; <span class=\"{role_cls}\">{role.upper()}</span>", unsafe_allow_html=True)
+            st.caption(f"{session.email}")
+            if documents is not None:
+                c1, c2 = st.columns(2)
+                c1.metric("Docs", len(documents))
+                c2.metric("Chunks", sum(int(d.chunk_count or 0) for d in documents))
+            if st.button("Sign Out", key="sign_out_btn", width="stretch"):
+                auth_service.sign_out(session)
+                _reset_user_session_data(clear_auth=True)
+                st.rerun()
 
-        if st.button("Sign Out", key="sign_out_btn"):
-            auth_service.sign_out(session)
-            _reset_user_session_data(clear_auth=True)
-            st.rerun()
-
-        st.divider()
-        st.header("System Status")
-        st.caption("Embeddings: `all-MiniLM-L6-v2` (Local CPU, 384-d)")
+        st.markdown("### System Status")
         raw_provider = getattr(rag_service.llm_service, "provider_name", "ollama")
         provider_label = (raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else "ollama").capitalize()
-        st.caption(f"LLM Model: `{rag_service.llm_service.config.model_name}` ({provider_label})")
-        st.caption(
-            f"Retrieval: Top-{rag_service.retrieval_service.config.default_top_k} | "
-            f"Min Similarity {rag_service.retrieval_service.config.default_similarity_threshold:.2f}"
-        )
+        with st.container(border=True):
+            st.caption(f"**LLM:** `{rag_service.llm_service.config.model_name}` ({provider_label})")
+            st.caption("**Embeddings:** `all-MiniLM-L6-v2` (384-d CPU)")
+            st.caption(
+                f"**Retrieval:** Top-{rag_service.retrieval_service.config.default_top_k} | "
+                f"Min {rag_service.retrieval_service.config.default_similarity_threshold:.2f}"
+            )
 
-        if st.button(f"Check {provider_label} Status", key="check_ollama_btn"):
+        if st.button(f"Check {provider_label} Status", key="check_ollama_btn", width="stretch"):
             st.session_state["ollama_health"] = rag_service.llm_service.check_health()
 
-        if st.button("Check Full System Health", key="check_full_health_btn"):
+        if st.button("Check Full System Health", key="check_full_health_btn", width="stretch"):
             st.session_state["system_health_report"] = collect_system_health(
                 llm_service=rag_service.llm_service,
                 embedding_service=rag_service.retrieval_service.embedding_service,
@@ -618,7 +752,7 @@ def _render_sidebar(
                 st.error(health.error_message or f"{provider_label} service is unavailable.")
 
         st.divider()
-        if st.button("Clear Chat History", key="clear_chat_btn"):
+        if st.button("Clear Chat History", key="clear_chat_btn", width="stretch"):
             st.session_state["chat_messages"] = []
 
 
@@ -639,11 +773,21 @@ def _render_chat_tab(
             "No ingested documents detected in your account yet. Upload a PDF or TXT document in the "
             "**Upload & Manage Documents** tab first, then ask questions here."
         )
-    elif not messages:
+    elif not messages and pending_query is None:
         st.info(
-            "Ask a question about your uploaded documents. Answers are grounded strictly "
-            "in your retrieved document chunks and include verified source citations."
+            "Ask a question about your uploaded documents below. Answers are grounded strictly "
+            "in your retrieved chunks with verified inline source citations."
         )
+        st.caption("Quick prompts:")
+        q_cols = st.columns(3)
+        suggestions = [
+            "Summarize the key points in my documents",
+            "What policies or rules are mentioned?",
+            "How does the technical architecture work?",
+        ]
+        for idx, (col, prompt_text) in enumerate(zip(q_cols, suggestions)):
+            if col.button(prompt_text, key=f"quick_prompt_{idx}", width="stretch"):
+                pending_query = prompt_text
 
     for msg in messages:
         with st.chat_message(msg["role"]):
@@ -892,6 +1036,7 @@ def main() -> None:
         layout="centered",
     )
     _load_streamlit_secrets_into_env()
+    _inject_custom_styles()
     _emit_pending_cookie_action()
 
     st.title("Mini Knowledge AI – RAG Assistant")
@@ -918,6 +1063,7 @@ def main() -> None:
                 _emit_pending_cookie_action()
 
     if raw_session is None:
+        _render_hero_badges()
         _render_auth_screen(auth_service)
         return
 
@@ -934,6 +1080,7 @@ def main() -> None:
         _reset_user_session_data(clear_auth=True)
         _emit_pending_cookie_action()
         st.session_state["auth_notice"] = str(exc)
+        _render_hero_badges()
         _render_auth_screen(auth_service)
         return
 
@@ -945,14 +1092,17 @@ def main() -> None:
         st.error(f"Application resource configuration error: {exc}")
         return
     rag_service = get_rag_service()
-
-    _render_sidebar(auth_service, rag_service, active_session)
+    raw_provider = getattr(rag_service.llm_service, "provider_name", "ollama")
+    provider_label = (raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else "ollama").capitalize()
+    _render_hero_badges(provider_label)
 
     documents, _ = _load_documents_cached(
         ingestion_service,
         active_session,
         force_refresh=False,
     )
+
+    _render_sidebar(auth_service, rag_service, active_session, documents=documents)
 
     is_admin = (
         active_session.profile is not None
