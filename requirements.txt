@@ -1,5 +1,6 @@
 # Core application & configuration dependencies (Phase 1)
 streamlit>=1.40.0
+streamlit-cookies-controller>=0.0.4
 python-dotenv>=1.0.1
 requests>=2.31.0
 

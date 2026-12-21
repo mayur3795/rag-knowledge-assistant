@@ -41,7 +41,7 @@ from src.services.retrieval_service import RetrievalService
 
 
 SESSION_REMOTE_VERIFY_TTL_SECONDS = 60.0
-SESSION_COOKIE_NAME = "mka_sid"
+SESSION_COOKIE_NAME = "mka_rag_sid_7f3c"
 SESSION_COOKIE_TTL_SECONDS = 86400  # 24 hours
 SESSION_STORE_MAX_ENTRIES = 500
 MAX_FILES_PER_BATCH = 10
@@ -551,21 +551,83 @@ def get_opaque_session_store() -> _OpaqueSessionStore:
     return _OpaqueSessionStore()
 
 
-def _read_session_cookie() -> str | None:
-    """Read opaque session cookie safely from the initial HTTP request headers."""
+def _get_cookie_controller() -> Any | None:
+    """Create a per-run CookieController bound to the app origin (safe on Streamlit Cloud)."""
     try:
-        raw = st.context.cookies.get(SESSION_COOKIE_NAME)
-        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+        from streamlit_cookies_controller import CookieController
+
+        return CookieController(key="mka_cookies_state")
     except Exception:  # noqa: BLE001
         return None
 
 
-def _emit_pending_cookie_action() -> None:
-    """Flush deferred cookie set/clear JS after rerun so the iframe actually executes."""
+def _is_https_request() -> bool:
+    """Detect HTTPS on Streamlit Cloud while allowing plain HTTP localhost development."""
+    try:
+        url = str(getattr(st.context, "url", "") or "").lower()
+        if url.startswith("https://"):
+            return True
+        if url.startswith("http://"):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return os.getenv("APP_ENV", "development").strip().lower() == "production"
+
+
+def _read_session_cookie(controller: Any | None = None) -> str | None:
+    """Read opaque Supabase session handle from HTTP headers, falling back to CookieController."""
+    try:
+        raw = st.context.cookies.get(SESSION_COOKIE_NAME)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    except Exception:  # noqa: BLE001
+        pass
+
+    if controller is not None:
+        try:
+            raw_cc = controller.get(SESSION_COOKIE_NAME)
+            if isinstance(raw_cc, str) and raw_cc.strip():
+                return raw_cc.strip()
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _emit_pending_cookie_action(controller: Any | None = None) -> None:
+    """Flush deferred cookie set/clear through same-origin CookieController after rerun."""
     action = st.session_state.pop("pending_cookie_action", None)
     if not isinstance(action, tuple) or len(action) != 2:
         return
     op, value = action
+    is_secure = _is_https_request()
+
+    if controller is not None:
+        try:
+            if op == "set" and value:
+                controller.set(
+                    SESSION_COOKIE_NAME,
+                    str(value),
+                    path="/",
+                    max_age=SESSION_COOKIE_TTL_SECONDS,
+                    secure=is_secure,
+                    same_site="lax",
+                )
+                return
+            if op == "clear":
+                try:
+                    controller.remove(
+                        SESSION_COOKIE_NAME,
+                        path="/",
+                        secure=is_secure,
+                        same_site="lax",
+                    )
+                except KeyError:
+                    pass
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("CookieController action failed (%s); falling back.", type(exc).__name__)
+
+    # Fallback JS only when CookieController is unavailable.
     if op == "set" and value:
         safe_name = json.dumps(SESSION_COOKIE_NAME)
         safe_val = json.dumps(value)
@@ -574,7 +636,7 @@ def _emit_pending_cookie_action() -> None:
             "(function(){try{"
             "var target=window.parent&&window.parent.document?window.parent.document:document;"
             "var sec=window.location.protocol==='https:'?'; Secure':'';"
-            f"target.cookie={safe_name}+'='+encodeURIComponent({safe_val})+'; path=/; max-age={SESSION_COOKIE_TTL_SECONDS}; SameSite=Strict'+sec;"
+            f"target.cookie={safe_name}+'='+encodeURIComponent({safe_val})+'; path=/; max-age={SESSION_COOKIE_TTL_SECONDS}; SameSite=Lax'+sec;"
             "}catch(e){}})();"
             "</script>"
         )
@@ -586,7 +648,7 @@ def _emit_pending_cookie_action() -> None:
             "(function(){try{"
             "var target=window.parent&&window.parent.document?window.parent.document:document;"
             "var sec=window.location.protocol==='https:'?'; Secure':'';"
-            f"target.cookie={safe_name}+'=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict'+sec;"
+            f"target.cookie={safe_name}+'=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax'+sec;"
             "}catch(e){}})();"
             "</script>"
         )
@@ -1545,7 +1607,8 @@ def main() -> None:
     )
     _load_streamlit_secrets_into_env()
     _inject_custom_styles()
-    _emit_pending_cookie_action()
+    cookie_controller = _get_cookie_controller()
+    _emit_pending_cookie_action(cookie_controller)
 
     st.title("Mini Knowledge AI – RAG Assistant")
     st.markdown(
@@ -1557,9 +1620,9 @@ def main() -> None:
     raw_session: AuthSession | None = st.session_state.get("auth_session")
     restored_from_cookie = False
 
-    # Restore authenticated session across browser refreshes using opaque server-side cookie handle.
+    # Restore Supabase Auth session across browser refreshes & new tabs via opaque handle.
     if raw_session is None:
-        cookie_sid = _read_session_cookie()
+        cookie_sid = _read_session_cookie(cookie_controller)
         if cookie_sid:
             stored_session = get_opaque_session_store().get(cookie_sid)
             if stored_session is not None:
@@ -1568,7 +1631,7 @@ def main() -> None:
                 restored_from_cookie = True
             else:
                 st.session_state["pending_cookie_action"] = ("clear", "")
-                _emit_pending_cookie_action()
+                _emit_pending_cookie_action(cookie_controller)
 
     if raw_session is None:
         _render_hero_badges()
@@ -1586,7 +1649,7 @@ def main() -> None:
             get_opaque_session_store().put(existing_sid, active_session)
     except (SessionExpiredError, AuthenticationError, AccountDisabledError) as exc:
         _reset_user_session_data(clear_auth=True)
-        _emit_pending_cookie_action()
+        _emit_pending_cookie_action(cookie_controller)
         st.session_state["auth_notice"] = str(exc)
         _render_hero_badges()
         _render_auth_screen(auth_service)

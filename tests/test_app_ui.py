@@ -447,12 +447,14 @@ class TestStreamlitAppUI(unittest.TestCase):
         mock_ingestion = MagicMock()
         mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
         mock_ingestion.list_user_documents.return_value = []
+        mock_cc = MagicMock()
+        mock_cc.get.return_value = None
         with (
+            patch("streamlit_cookies_controller.CookieController", return_value=mock_cc),
             patch("src.services.auth_service.AuthService", return_value=mock_auth),
             patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
             patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
             patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
-            patch("streamlit.components.v1.html") as mock_html,
         ):
             at = AppTest.from_file(APP_PATH).run(timeout=15)
             at.text_input(key="signin_email").set_value("alice@example.com")
@@ -462,11 +464,14 @@ class TestStreamlitAppUI(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertEqual(at.session_state["auth_session"].user_id, "user-a")
         self.assertIn("opaque_session_id", at.session_state)
-        self.assertTrue(mock_html.called)
-        emitted_js = str(mock_html.call_args.args[0])
-        self.assertIn("mka_sid", emitted_js)
-        self.assertNotIn(session_a.access_token, emitted_js)
-        self.assertNotIn(session_a.refresh_token, emitted_js)
+        mock_cc.set.assert_called_once()
+        set_args, set_kwargs = mock_cc.set.call_args
+        self.assertEqual(set_args[0], "mka_rag_sid_7f3c")
+        self.assertEqual(set_args[1], at.session_state["opaque_session_id"])
+        self.assertNotEqual(set_args[1], session_a.access_token)
+        self.assertNotEqual(set_args[1], session_a.refresh_token)
+        self.assertEqual(set_kwargs["same_site"], "lax")
+        self.assertEqual(set_kwargs["path"], "/")
 
     def test_multiple_file_upload_batch_summary_and_delete_cleanup(self) -> None:
         from src.models.document import IngestionResult
