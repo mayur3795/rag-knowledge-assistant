@@ -4,7 +4,7 @@ This guide deploys **Mini Knowledge AI – RAG Assistant** publicly for **₹0 /
 - **Hosting:** [Streamlit Community Cloud](https://share.streamlit.io) (free tier, auto-deploys from GitHub `main`)
 - **Database, Auth & Vector Search:** Your existing **Supabase Free** project (`PostgreSQL 17.12` + `pgvector` + RLS)
 - **Embeddings:** Local CPU `sentence-transformers/all-MiniLM-L6-v2` (runs inside Streamlit Cloud)
-- **LLM (free tier for cloud demo):** **Groq** (`llama-3.1-8b-instant`) or **Google Gemini** (`gemini-2.0-flash`) — local **Ollama** (`qwen2.5:1.5b`) remains the default when running on your machine (`LLM_PROVIDER=ollama`)
+- **LLM (free tier for cloud demo):** **Groq** (`openai/gpt-oss-20b`) or **Google Gemini** (`gemini-2.0-flash`) — local **Ollama** (`qwen2.5:1.5b`) remains the default when running on your machine (`LLM_PROVIDER=ollama`)
 
 ---
 
@@ -44,7 +44,7 @@ SUPABASE_ANON_KEY = "your_supabase_anon_publishable_key"
 # Choose "groq" or "gemini" for cloud demo (local runs default to "ollama")
 LLM_PROVIDER = "groq"
 GROQ_API_KEY = "gsk_your_free_groq_api_key"
-GROQ_MODEL = "llama-3.1-8b-instant"
+GROQ_MODEL = "openai/gpt-oss-20b"
 
 # Or switch to Gemini instead:
 # LLM_PROVIDER = "gemini"

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+import secrets
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from src.config import ConfigurationError, load_resource_limits_config
 from src.exceptions import DatabaseError, format_safe_user_error
@@ -33,6 +38,9 @@ from src.services.retrieval_service import RetrievalService
 
 
 SESSION_REMOTE_VERIFY_TTL_SECONDS = 60.0
+SESSION_COOKIE_NAME = "mka_sid"
+SESSION_COOKIE_TTL_SECONDS = 86400  # 24 hours
+SESSION_STORE_MAX_ENTRIES = 500
 _ALLOWED_STREAMLIT_SECRET_KEYS: tuple[str, ...] = (
     "APP_ENV",
     "LOG_LEVEL",
@@ -142,6 +150,125 @@ def _session_token_fingerprint(session: AuthSession) -> str:
     return hashlib.sha256(session.access_token.encode("utf-8")).hexdigest()[:16]
 
 
+class _OpaqueSessionStore:
+    """Thread-safe bounded in-memory map: random opaque cookie ID -> AuthSession.
+
+    Zero JWTs, refresh tokens, or emails are ever placed in browser cookies or URLs.
+    If the server container restarts, entries clear safely and users sign in again.
+    """
+
+    def __init__(self, *, max_entries: int = SESSION_STORE_MAX_ENTRIES, ttl_seconds: int = SESSION_COOKIE_TTL_SECONDS) -> None:
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[str, tuple[AuthSession, float]] = OrderedDict()
+        self._max_entries = max_entries
+        self._ttl_seconds = ttl_seconds
+
+    def create(self, session: AuthSession) -> str:
+        sid = secrets.token_urlsafe(32)
+        self.put(sid, session)
+        return sid
+
+    def put(self, sid: str, session: AuthSession) -> None:
+        if not sid:
+            return
+        expires = time.monotonic() + self._ttl_seconds
+        with self._lock:
+            self._entries[sid] = (session, expires)
+            self._entries.move_to_end(sid)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def get(self, sid: str | None) -> AuthSession | None:
+        if not sid or not isinstance(sid, str):
+            return None
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(sid)
+            if item is None:
+                return None
+            session, expires = item
+            if now >= expires:
+                self._entries.pop(sid, None)
+                return None
+            self._entries.move_to_end(sid)
+            return session
+
+    def delete(self, sid: str | None) -> None:
+        if not sid:
+            return
+        with self._lock:
+            self._entries.pop(sid, None)
+
+
+@st.cache_resource
+def get_opaque_session_store() -> _OpaqueSessionStore:
+    """Return process-wide bounded store mapping opaque `mka_sid` cookie handles to sessions."""
+    return _OpaqueSessionStore()
+
+
+def _read_session_cookie() -> str | None:
+    """Read opaque session cookie safely from the initial HTTP request headers."""
+    try:
+        raw = st.context.cookies.get(SESSION_COOKIE_NAME)
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _emit_pending_cookie_action() -> None:
+    """Flush deferred cookie set/clear JS after rerun so the iframe actually executes."""
+    action = st.session_state.pop("pending_cookie_action", None)
+    if not isinstance(action, tuple) or len(action) != 2:
+        return
+    op, value = action
+    if op == "set" and value:
+        safe_name = json.dumps(SESSION_COOKIE_NAME)
+        safe_val = json.dumps(value)
+        js = (
+            "<script>"
+            "(function(){try{"
+            "var target=window.parent&&window.parent.document?window.parent.document:document;"
+            "var sec=window.location.protocol==='https:'?'; Secure':'';"
+            f"target.cookie={safe_name}+'='+encodeURIComponent({safe_val})+'; path=/; max-age={SESSION_COOKIE_TTL_SECONDS}; SameSite=Strict'+sec;"
+            "}catch(e){}})();"
+            "</script>"
+        )
+        components.html(js, height=0, width=0)
+    elif op == "clear":
+        safe_name = json.dumps(SESSION_COOKIE_NAME)
+        js = (
+            "<script>"
+            "(function(){try{"
+            "var target=window.parent&&window.parent.document?window.parent.document:document;"
+            "var sec=window.location.protocol==='https:'?'; Secure':'';"
+            f"target.cookie={safe_name}+'=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict'+sec;"
+            "}catch(e){}})();"
+            "</script>"
+        )
+        components.html(js, height=0, width=0)
+
+
+def _persist_session_cookie(session: AuthSession) -> None:
+    """Create or update the server-side opaque session handle and queue browser cookie write."""
+    store = get_opaque_session_store()
+    existing_sid = st.session_state.get("opaque_session_id")
+    if isinstance(existing_sid, str) and existing_sid:
+        store.put(existing_sid, session)
+    else:
+        existing_sid = store.create(session)
+        st.session_state["opaque_session_id"] = existing_sid
+    st.session_state["pending_cookie_action"] = ("set", existing_sid)
+
+
+def _clear_persisted_session_cookie() -> None:
+    """Delete server-side opaque session handle and queue browser cookie deletion."""
+    store = get_opaque_session_store()
+    sid = st.session_state.pop("opaque_session_id", None) or _read_session_cookie()
+    if sid:
+        store.delete(sid)
+    st.session_state["pending_cookie_action"] = ("clear", "")
+
+
 def _reset_user_session_data(*, clear_auth: bool = False) -> None:
     """Clear all user-scoped session state so data can never leak across users."""
     keys_to_clear = [
@@ -158,6 +285,7 @@ def _reset_user_session_data(*, clear_auth: bool = False) -> None:
         keys_to_clear.extend(
             ["auth_session", "auth_session_validated_at", "auth_session_token_fp"]
         )
+        _clear_persisted_session_cookie()
     for key in keys_to_clear:
         st.session_state.pop(key, None)
 
@@ -259,6 +387,7 @@ def _render_auth_screen(auth_service: AuthService) -> None:
                     st.session_state["auth_session"] = session
                     st.session_state["session_owner_user_id"] = session.user_id
                     _mark_session_remotely_verified(session)
+                    _persist_session_cookie(session)
                     st.rerun()
 
     with signup_tab:
@@ -291,6 +420,7 @@ def _render_auth_screen(auth_service: AuthService) -> None:
                             st.session_state["auth_session"] = session
                             st.session_state["session_owner_user_id"] = session.user_id
                             _mark_session_remotely_verified(session)
+                            _persist_session_cookie(session)
                             st.rerun()
                         else:
                             st.success(message)
@@ -762,6 +892,7 @@ def main() -> None:
         layout="centered",
     )
     _load_streamlit_secrets_into_env()
+    _emit_pending_cookie_action()
 
     st.title("Mini Knowledge AI – RAG Assistant")
     st.markdown(
@@ -771,19 +902,37 @@ def main() -> None:
 
     auth_service = get_auth_service()
     raw_session: AuthSession | None = st.session_state.get("auth_session")
+    restored_from_cookie = False
+
+    # Restore authenticated session across browser refreshes using opaque server-side cookie handle.
+    if raw_session is None:
+        cookie_sid = _read_session_cookie()
+        if cookie_sid:
+            stored_session = get_opaque_session_store().get(cookie_sid)
+            if stored_session is not None:
+                raw_session = stored_session
+                st.session_state["opaque_session_id"] = cookie_sid
+                restored_from_cookie = True
+            else:
+                st.session_state["pending_cookie_action"] = ("clear", "")
+                _emit_pending_cookie_action()
 
     if raw_session is None:
         _render_auth_screen(auth_service)
         return
 
-    verify_remote = _should_verify_session_remotely(raw_session)
+    verify_remote = True if restored_from_cookie else _should_verify_session_remotely(raw_session)
     try:
         active_session = auth_service.validate_session(raw_session, verify_remote=verify_remote)
         st.session_state["auth_session"] = active_session
         if verify_remote:
             _mark_session_remotely_verified(active_session)
+        existing_sid = st.session_state.get("opaque_session_id")
+        if isinstance(existing_sid, str) and existing_sid:
+            get_opaque_session_store().put(existing_sid, active_session)
     except (SessionExpiredError, AuthenticationError, AccountDisabledError) as exc:
         _reset_user_session_data(clear_auth=True)
+        _emit_pending_cookie_action()
         st.session_state["auth_notice"] = str(exc)
         _render_auth_screen(auth_service)
         return

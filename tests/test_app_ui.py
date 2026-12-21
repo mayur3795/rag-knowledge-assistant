@@ -415,6 +415,59 @@ class TestStreamlitAppUI(unittest.TestCase):
         self.assertNotIn("auth_session_token_fp", at.session_state)
         self.assertNotIn("auth_session_validated_at", at.session_state)
 
+    def test_opaque_session_store_lifecycle_and_expiration(self) -> None:
+        from app import _OpaqueSessionStore
+
+        session_a = _make_session("user-a", "alice@example.com")
+        session_b = _make_session("user-b", "bob@example.com")
+        session_c = _make_session("user-c", "carol@example.com")
+
+        # Bounded LRU + creation/retrieval/deletion
+        store = _OpaqueSessionStore(max_entries=2, ttl_seconds=60)
+        sid_a = store.create(session_a)
+        sid_b = store.create(session_b)
+        self.assertEqual(store.get(sid_a), session_a)
+        sid_c = store.create(session_c)  # evicts sid_b (LRU)
+        self.assertIsNone(store.get(sid_b))
+        self.assertEqual(store.get(sid_a), session_a)
+        self.assertEqual(store.get(sid_c), session_c)
+
+        store.delete(sid_a)
+        self.assertIsNone(store.get(sid_a))
+        self.assertIsNone(store.get(None))
+        self.assertIsNone(store.get(""))
+
+        # Expired TTL entry must return None and be removed
+        short_store = _OpaqueSessionStore(max_entries=4, ttl_seconds=0)
+        expired_sid = short_store.create(session_a)
+        self.assertIsNone(short_store.get(expired_sid))
+
+        # AppTest verifies Sign In queues cookie persistence safely without leaking raw JWT
+        mock_auth = _mock_auth_service(session_to_return=session_a)
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = []
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+            patch("streamlit.components.v1.html") as mock_html,
+        ):
+            at = AppTest.from_file(APP_PATH).run(timeout=15)
+            at.text_input(key="signin_email").set_value("alice@example.com")
+            at.text_input(key="signin_password").set_value("strongpass123")
+            next(b for b in at.button if b.label == "Sign In").click().run(timeout=15)
+
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state["auth_session"].user_id, "user-a")
+        self.assertIn("opaque_session_id", at.session_state)
+        self.assertTrue(mock_html.called)
+        emitted_js = str(mock_html.call_args.args[0])
+        self.assertIn("mka_sid", emitted_js)
+        self.assertNotIn(session_a.access_token, emitted_js)
+        self.assertNotIn(session_a.refresh_token, emitted_js)
+
 
 if __name__ == "__main__":
     unittest.main()

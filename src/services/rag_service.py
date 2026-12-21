@@ -456,13 +456,13 @@ class RagService:
                 total_ms,
             )
             if isinstance(exc, OllamaTimeoutError):
-                prefix = "Local LLM timed out"
+                prefix = "LLM request timed out"
             elif isinstance(exc, OllamaModelNotFoundError):
-                prefix = "Local LLM model unavailable"
+                prefix = "LLM model unavailable"
             elif isinstance(exc, OllamaUnavailableError):
-                prefix = "Local LLM unavailable"
+                prefix = "LLM service unavailable"
             else:
-                prefix = "Local LLM generation failed"
+                prefix = "LLM generation failed"
             return RagResponse(
                 query=cleaned_query,
                 answer=f"{prefix}: {exc}",

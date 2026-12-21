@@ -34,7 +34,7 @@ DEFAULT_OLLAMA_KEEP_ALIVE = "5m"
 
 DEFAULT_LLM_PROVIDER = "ollama"
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_CLOUD_TIMEOUT_SECONDS = 30.0
