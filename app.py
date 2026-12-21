@@ -43,6 +43,10 @@ SESSION_COOKIE_NAME = "mka_sid"
 SESSION_COOKIE_TTL_SECONDS = 86400  # 24 hours
 SESSION_STORE_MAX_ENTRIES = 500
 MAX_FILES_PER_BATCH = 10
+CHAT_MAX_USERS = 100
+CHAT_MAX_THREADS_PER_USER = 25
+CHAT_MAX_MESSAGES_PER_THREAD = 50
+CHAT_TITLE_MAX_CHARS = 36
 _ALLOWED_STREAMLIT_SECRET_KEYS: tuple[str, ...] = (
     "APP_ENV",
     "LOG_LEVEL",
@@ -246,6 +250,152 @@ def _format_file_size(num_bytes: int | None) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
+def _format_chat_title(text: str) -> str:
+    compact = " ".join(text.split())
+    if not compact:
+        return "New Chat"
+    if len(compact) <= CHAT_TITLE_MAX_CHARS:
+        return compact
+    return compact[: CHAT_TITLE_MAX_CHARS - 1].rstrip() + "…"
+
+
+class _UserChatHistoryStore:
+    """Thread-safe, bounded, strictly user-scoped conversation history store.
+
+    Every thread belongs exclusively to one `user_id` so conversations can never
+    leak across users. Survives browser refreshes (`F5`) on the active server.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_users: int = CHAT_MAX_USERS,
+        max_threads_per_user: int = CHAT_MAX_THREADS_PER_USER,
+        max_messages_per_thread: int = CHAT_MAX_MESSAGES_PER_THREAD,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._users: OrderedDict[str, OrderedDict[str, dict[str, Any]]] = OrderedDict()
+        self._max_users = max_users
+        self._max_threads = max_threads_per_user
+        self._max_messages = max_messages_per_thread
+
+    def _user_bucket(self, user_id: str) -> OrderedDict[str, dict[str, Any]]:
+        bucket = self._users.get(user_id)
+        if bucket is None:
+            bucket = OrderedDict()
+            self._users[user_id] = bucket
+            while len(self._users) > self._max_users:
+                self._users.popitem(last=False)
+        else:
+            self._users.move_to_end(user_id)
+        return bucket
+
+    def create_thread(self, user_id: str, *, title: str = "New Chat") -> str:
+        tid = secrets.token_hex(4)
+        with self._lock:
+            bucket = self._user_bucket(user_id)
+            bucket[tid] = {
+                "id": tid,
+                "title": title,
+                "messages": [],
+                "updated_at": time.time(),
+            }
+            bucket.move_to_end(tid)
+            while len(bucket) > self._max_threads:
+                bucket.popitem(last=False)
+        return tid
+
+    def list_threads(self, user_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            bucket = self._users.get(user_id)
+            if not bucket:
+                return []
+            return [
+                {
+                    "id": t["id"],
+                    "title": t["title"],
+                    "message_count": len(t["messages"]),
+                    "updated_at": t["updated_at"],
+                }
+                for t in reversed(list(bucket.values()))
+            ]
+
+    def get_messages(self, user_id: str, thread_id: str) -> list[dict[str, Any]] | None:
+        with self._lock:
+            bucket = self._users.get(user_id)
+            if not bucket or thread_id not in bucket:
+                return None
+            return list(bucket[thread_id]["messages"])
+
+    def save_messages(self, user_id: str, thread_id: str, messages: list[dict[str, Any]]) -> None:
+        trimmed = list(messages[-self._max_messages :])
+        with self._lock:
+            bucket = self._user_bucket(user_id)
+            thread = bucket.get(thread_id)
+            if thread is None:
+                thread = {
+                    "id": thread_id,
+                    "title": "New Chat",
+                    "messages": [],
+                    "updated_at": time.time(),
+                }
+                bucket[thread_id] = thread
+            thread["messages"] = trimmed
+            if thread["title"] == "New Chat":
+                first_user = next(
+                    (m.get("content", "") for m in trimmed if m.get("role") == "user" and m.get("content")),
+                    "",
+                )
+                if first_user:
+                    thread["title"] = _format_chat_title(str(first_user))
+            thread["updated_at"] = time.time()
+            bucket.move_to_end(thread_id)
+
+    def clear_thread(self, user_id: str, thread_id: str) -> None:
+        with self._lock:
+            bucket = self._users.get(user_id)
+            if bucket and thread_id in bucket:
+                bucket[thread_id]["messages"] = []
+                bucket[thread_id]["title"] = "New Chat"
+                bucket[thread_id]["updated_at"] = time.time()
+
+    def delete_thread(self, user_id: str, thread_id: str) -> None:
+        with self._lock:
+            bucket = self._users.get(user_id)
+            if bucket:
+                bucket.pop(thread_id, None)
+
+
+@st.cache_resource
+def get_chat_history_store() -> _UserChatHistoryStore:
+    """Return process-wide bounded per-user chat history store."""
+    return _UserChatHistoryStore()
+
+
+def _ensure_active_chat_thread(user_id: str) -> str:
+    """Ensure the authenticated user always has an active conversation loaded in session state."""
+    store = get_chat_history_store()
+    active_id = st.session_state.get("active_chat_id")
+    if isinstance(active_id, str) and active_id:
+        existing_msgs = store.get_messages(user_id, active_id)
+        if existing_msgs is not None:
+            if "chat_messages" not in st.session_state:
+                st.session_state["chat_messages"] = existing_msgs
+            return active_id
+
+    threads = store.list_threads(user_id)
+    if threads:
+        latest_id = str(threads[0]["id"])
+        st.session_state["active_chat_id"] = latest_id
+        st.session_state["chat_messages"] = store.get_messages(user_id, latest_id) or []
+        return latest_id
+
+    new_id = store.create_thread(user_id)
+    st.session_state["active_chat_id"] = new_id
+    st.session_state["chat_messages"] = []
+    return new_id
+
+
 @st.cache_resource
 def get_shared_embedding_service() -> EmbeddingService:
     """Create and cache a single stateless EmbeddingService shared across users."""
@@ -414,6 +564,7 @@ def _reset_user_session_data(*, clear_auth: bool = False) -> None:
     """Clear all user-scoped session state so data can never leak across users."""
     keys_to_clear = [
         "chat_messages",
+        "active_chat_id",
         "cached_documents",
         "cached_documents_owner_id",
         "cached_documents_error",
@@ -760,6 +911,43 @@ def _render_sidebar(
                 _reset_user_session_data(clear_auth=True)
                 st.rerun()
 
+        if st.button("＋ New Chat", key="new_chat_btn", type="primary", width="stretch"):
+            chat_store = get_chat_history_store()
+            # Avoid stacking multiple empty "New Chat" threads.
+            existing_active = st.session_state.get("active_chat_id")
+            if isinstance(existing_active, str) and st.session_state.get("chat_messages"):
+                new_id = chat_store.create_thread(session.user_id)
+                st.session_state["active_chat_id"] = new_id
+            elif not existing_active:
+                new_id = chat_store.create_thread(session.user_id)
+                st.session_state["active_chat_id"] = new_id
+            st.session_state["chat_messages"] = []
+            st.rerun()
+
+        chat_store = get_chat_history_store()
+        threads = chat_store.list_threads(session.user_id)
+        active_chat_id = st.session_state.get("active_chat_id")
+        if threads:
+            st.markdown("### Chat History")
+            for t in threads:
+                tid = str(t["id"])
+                is_active = tid == active_chat_id
+                prefix = "● " if is_active else ""
+                label = f"{prefix}{t['title']}"
+                t_col, del_col = st.columns([5, 1])
+                if t_col.button(label, key=f"select_chat_{tid}", width="stretch"):
+                    st.session_state["active_chat_id"] = tid
+                    st.session_state["chat_messages"] = chat_store.get_messages(session.user_id, tid) or []
+                    st.rerun()
+                if del_col.button("×", key=f"delete_chat_{tid}", help="Delete conversation"):
+                    chat_store.delete_thread(session.user_id, tid)
+                    if is_active:
+                        st.session_state.pop("active_chat_id", None)
+                        st.session_state.pop("chat_messages", None)
+                        _ensure_active_chat_thread(session.user_id)
+                    st.rerun()
+
+        st.divider()
         st.markdown("### System Status")
         raw_provider = getattr(rag_service.llm_service, "provider_name", "ollama")
         provider_label = (raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else "ollama").capitalize()
@@ -798,6 +986,9 @@ def _render_sidebar(
 
         st.divider()
         if st.button("Clear Chat History", key="clear_chat_btn", width="stretch"):
+            active_id = st.session_state.get("active_chat_id")
+            if isinstance(active_id, str) and active_id:
+                get_chat_history_store().clear_thread(session.user_id, active_id)
             st.session_state["chat_messages"] = []
 
 
@@ -855,6 +1046,8 @@ def _render_chat_tab(
         return
 
     messages.append({"role": "user", "content": cleaned_query})
+    active_chat_id = _ensure_active_chat_thread(session.user_id)
+    get_chat_history_store().save_messages(session.user_id, active_chat_id, messages)
     with st.chat_message("user"):
         st.markdown(cleaned_query)
 
@@ -915,6 +1108,7 @@ def _render_chat_tab(
             "metrics": metrics_text,
         }
     )
+    get_chat_history_store().save_messages(session.user_id, active_chat_id, messages)
 
 
 def _render_upload_tab(
@@ -1204,6 +1398,7 @@ def main() -> None:
         return
 
     _ensure_session_isolation(active_session)
+    _ensure_active_chat_thread(active_session.user_id)
 
     try:
         ingestion_service = get_ingestion_service()

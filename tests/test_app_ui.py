@@ -519,6 +519,49 @@ class TestStreamlitAppUI(unittest.TestCase):
         self.assertEqual(metric_map["Duplicates Skipped"], "1")
         self.assertEqual(metric_map["Failed"], "0")
 
+    def test_user_chat_history_store_new_chat_switching_and_isolation(self) -> None:
+        from app import _UserChatHistoryStore
+
+        store = _UserChatHistoryStore(max_users=2, max_threads_per_user=2, max_messages_per_thread=10)
+        t1 = store.create_thread("user-a")
+        store.save_messages(
+            "user-a",
+            t1,
+            [
+                {"role": "user", "content": "What is the remote work policy after onboarding?"},
+                {"role": "assistant", "content": "Up to 3 days per week [S1]."},
+            ],
+        )
+        # Auto-titled from first user question
+        threads_a = store.list_threads("user-a")
+        self.assertEqual(len(threads_a), 1)
+        self.assertTrue(threads_a[0]["title"].startswith("What is the remote work policy"))
+
+        # New chat preserves previous thread in history
+        t2 = store.create_thread("user-a")
+        store.save_messages("user-a", t2, [{"role": "user", "content": "Second chat question"}])
+        self.assertEqual([t["id"] for t in store.list_threads("user-a")], [t2, t1])
+        self.assertEqual(len(store.get_messages("user-a", t1) or []), 2)
+
+        # User B can NEVER read or delete User A's threads
+        self.assertEqual(store.list_threads("user-b"), [])
+        self.assertIsNone(store.get_messages("user-b", t1))
+        store.delete_thread("user-b", t1)
+        self.assertIsNotNone(store.get_messages("user-a", t1))
+
+        # LRU cap evicts oldest thread when exceeding max_threads_per_user=2
+        t3 = store.create_thread("user-a")
+        self.assertEqual(len(store.list_threads("user-a")), 2)
+        self.assertIsNone(store.get_messages("user-a", t1))
+        self.assertIsNotNone(store.get_messages("user-a", t2))
+        self.assertIsNotNone(store.get_messages("user-a", t3))
+
+        # Delete active thread & clear thread
+        store.clear_thread("user-a", t2)
+        self.assertEqual(store.get_messages("user-a", t2), [])
+        store.delete_thread("user-a", t3)
+        self.assertIsNone(store.get_messages("user-a", t3))
+
 
 if __name__ == "__main__":
     unittest.main()
