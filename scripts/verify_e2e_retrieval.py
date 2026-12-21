@@ -1,16 +1,19 @@
-"""Live end-to-end verification for semantic search & retrieval against Supabase.
+"""Live end-to-end verification for authenticated semantic search & retrieval against Supabase.
 
-Ingests two clearly identified synthetic test documents, runs relevant and
-irrelevant semantic queries using `RetrievalService`, inspects the PostgreSQL
-HNSW query plan (`EXPLAIN`), and safely removes only the synthetic test rows.
+Signs in as `TEST_USER_A_EMAIL`, ingests two clearly identified synthetic test
+documents, runs relevant and irrelevant semantic queries using `RetrievalService`,
+inspects the PostgreSQL HNSW query plan (`EXPLAIN`), and safely removes only
+the synthetic test rows.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pymupdf
+from dotenv import load_dotenv
 from pgvector import Vector
 from pgvector.psycopg import register_vector
 
@@ -18,7 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.database import db_connection
+from src.config import DEFAULT_ENV_PATH, ConfigurationError, load_supabase_auth_config
+from src.database import close_reusable_connection, db_connection
+from src.services.auth_service import AuthService
 from src.services.embedding_service import EmbeddingService
 from src.services.ingestion_service import IngestionService
 from src.services.retrieval_service import RetrievalService
@@ -52,10 +57,25 @@ def _build_pgvector_pdf() -> bytes:
 
 
 def run_e2e_retrieval_verification() -> int:
-    """Run live semantic retrieval checks and verify HNSW index compatibility."""
+    """Run live authenticated semantic retrieval checks and verify HNSW index compatibility."""
+    load_dotenv(dotenv_path=DEFAULT_ENV_PATH, override=False)
+    try:
+        auth_cfg = load_supabase_auth_config()
+    except ConfigurationError as exc:
+        print(f"[BLOCKED] {exc}")
+        return 2
+
+    email = os.getenv("TEST_USER_A_EMAIL", "").strip()
+    password = os.getenv("TEST_USER_A_PASSWORD", "")
+    if not email or not password:
+        print("[BLOCKED] TEST_USER_A_EMAIL and TEST_USER_A_PASSWORD must be set in .env.")
+        return 2
+
+    auth_service = AuthService(auth_cfg)
+    session = auth_service.sign_in(email, password)
     embedding_service = EmbeddingService()
-    ingestion_service = IngestionService(embedding_service=embedding_service)
-    retrieval_service = RetrievalService(embedding_service=embedding_service)
+    ingestion_service = IngestionService(embedding_service=embedding_service, auth_service=auth_service)
+    retrieval_service = RetrievalService(embedding_service=embedding_service, auth_service=auth_service)
 
     created_ids: list[str] = []
 
@@ -64,11 +84,13 @@ def run_e2e_retrieval_verification() -> int:
         pdf_res = ingestion_service.ingest_document(
             SYNTHETIC_PDF_NAME,
             _build_pgvector_pdf(),
+            auth_session=session,
             allow_duplicate=True,
         )
         txt_res = ingestion_service.ingest_document(
             SYNTHETIC_TXT_NAME,
             b"Artisan sourdough bread requires flour, water, salt, starter fermentation, and a hot Dutch oven.",
+            auth_session=session,
             allow_duplicate=True,
         )
         if pdf_res.status != "completed" or not pdf_res.document_id:
@@ -89,6 +111,7 @@ def run_e2e_retrieval_verification() -> int:
         print("[STEP 2] Running relevant semantic search query (top_k=3, threshold=0.35)...")
         rel_response = retrieval_service.retrieve(
             "How does pgvector store 384-dimensional embeddings and perform cosine search?",
+            auth_session=session,
             top_k=3,
             similarity_threshold=0.35,
         )
@@ -109,6 +132,7 @@ def run_e2e_retrieval_verification() -> int:
         print("[STEP 3] Running unrelated query to verify similarity threshold filtering...")
         irrel_response = retrieval_service.retrieve(
             "Quantum chromodynamics quark confinement lattice gauge simulation",
+            auth_session=session,
             top_k=3,
             similarity_threshold=0.35,
         )
@@ -155,7 +179,6 @@ def run_e2e_retrieval_verification() -> int:
             register_vector(conn)
             with conn.transaction():
                 with conn.cursor() as cur:
-                    # Force planner check on tiny table to verify HNSW index compatibility.
                     cur.execute("SET LOCAL enable_seqscan = off;")
                     cur.execute(explain_sql, (query_vec, query_vec, 9, 0.35, 3))
                     plan_lines = [row[0] for row in cur.fetchall()]
@@ -170,7 +193,7 @@ def run_e2e_retrieval_verification() -> int:
         if created_ids:
             print("[STEP 5] Cleaning up synthetic test records...")
             for doc_id in created_ids:
-                ingestion_service.repository.delete_document(doc_id)
+                ingestion_service.delete_user_document(session, doc_id)
             with db_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -179,6 +202,8 @@ def run_e2e_retrieval_verification() -> int:
                     )
                     remaining = cur.fetchone()[0]
             print(f"[OK] Cleanup complete (remaining_test_rows={remaining}).")
+        auth_service.sign_out(session)
+        close_reusable_connection()
 
 
 if __name__ == "__main__":

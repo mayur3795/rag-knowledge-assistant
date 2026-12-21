@@ -1,195 +1,145 @@
 # Mini Knowledge AI – RAG Assistant
 
-A local-first, free-tier-friendly Python + Streamlit Retrieval-Augmented Generation (RAG) portfolio application backed by Supabase PostgreSQL (`pgvector`) and local CPU embeddings (`all-MiniLM-L6-v2`).
+A local-first, free-tier-friendly Python + Streamlit Retrieval-Augmented Generation (RAG) portfolio application backed by Supabase PostgreSQL (`pgvector`), local CPU embeddings (`all-MiniLM-L6-v2`), and local Ollama (`qwen2.5:1.5b`) inference.
 
-## Current Status
+## Project Purpose & Main Features
 
-**Phase 9 Complete — Production Readiness & Application Hardening**
-- Supabase Auth (sign up, sign in, sign out, session refresh, password reset) with server-authoritative `public.user_profiles` (`user` / `admin` roles) and TTL remote revalidation.
-- Database-enforced multi-user document and vector chunk isolation via PostgreSQL Row Level Security (`auth.uid()`), PostgREST user JWT execution, composite/HNSW indexes, offset pagination, `100`-chunk batched ingestion with interrupted-upload cleanup, and `SECURITY INVOKER` pgvector RPCs (`ingest_document_with_chunks`, `match_document_chunks`, `list_user_documents`, `cleanup_stale_processing_documents`).
-- PDF & TXT upload validation (executable/binary signature blocking, 200-page / 500k-char limits), chunking, local `all-MiniLM-L6-v2` (384-d CPU) embeddings, local Ollama (`qwen2.5:1.5b`) RAG answers, citation validation, multi-line prompt-injection protection, centralized `AppError` taxonomy, structured secret-redacted observability, and isolated Streamlit UI.
+Mini Knowledge AI enables authenticated users to upload private PDF and UTF-8 TXT documents, automatically extract, clean, chunk, and embed text locally on CPU, and ask grounded questions with verified inline source citations and page references—with **zero paid APIs (`₹0` policy)** and **strict database-enforced multi-user isolation**.
 
-## Architecture Overview
-
-See [docs/architecture.md](docs/architecture.md), [docs/llm-integration.md](docs/llm-integration.md), [docs/authentication-security.md](docs/authentication-security.md), [docs/production-readiness-report.md](docs/production-readiness-report.md), [docs/deployment-readiness.md](docs/deployment-readiness.md), and [docs/performance-benchmark.md](docs/performance-benchmark.md) for architecture, security, operations, and benchmark results.
-
-```text
-Minimal-Rag-system/
-├── .venv/                           # Local Python 3.12+ virtual environment
-├── .cache/models/                   # Local HuggingFace/SentenceTransformer model cache (git-ignored)
-├── docs/
-│   ├── architecture.md              # Pipeline architecture, retrieval, & security notes
-│   ├── llm-integration.md           # Local Ollama setup, prompt guard, & citation flow
-│   └── performance-optimization.md  # Bottleneck analysis & before/after benchmarks
-├── scripts/
-│   ├── __init__.py
-│   ├── benchmark_rag.py             # Latency & memory benchmark script
-│   ├── test_supabase_connection.py  # Read-only Supabase & pgvector health check
-│   ├── verify_e2e_ingestion.py      # Live synthetic PDF end-to-end ingestion check
-│   ├── verify_e2e_retrieval.py      # Live semantic search & HNSW query-plan check
-│   └── verify_e2e_rag.py            # Live E2E RAG pipeline verification
-├── src/
-│   ├── __init__.py
-│   ├── config.py                    # Server-side .env configuration loader & validator
-│   ├── database.py                  # SSL-enforced psycopg 3 + reusable connection utilities
-│   ├── models/
-│   │   ├── __init__.py
-│   │   ├── document.py              # Typed dataclasses for pages, chunks, records, results
-│   │   ├── rag.py                   # OllamaHealthStatus, SourceCitation, RagResponse
-│   │   └── retrieval.py             # Typed models & validators for semantic retrieval
-│   ├── repositories/
-│   │   ├── __init__.py
-│   │   ├── document_repository.py   # Transactional pgvector persistence for documents & chunks
-│   │   └── retrieval_repository.py  # Parameterized HNSW cosine similarity search
-│   └── services/
-│       ├── __init__.py
-│       ├── document_extractor.py    # Validation & PyMuPDF / UTF-8 text extraction
-│       ├── text_processor.py        # Non-destructive whitespace & newline normalization
-│       ├── chunking_service.py      # Token-aware overlapping chunker with page metadata
-│       ├── embedding_service.py     # Lazy-loaded, cached local CPU 384-d embeddings
-│       ├── ingestion_service.py     # End-to-end ingestion orchestrator
-│       ├── llm_service.py           # Local Ollama client & health/model checks
-│       ├── prompt_guard.py          # Prompt-injection detection & untrusted chunk sanitization
-│       ├── rag_service.py           # Grounded RAG orchestrator & citation validator
-│       └── retrieval_service.py     # Top-K semantic search & threshold filtering service
-├── tests/                           # Automated unit, security, & UI tests (unittest)
-├── app.py                           # Streamlit RAG chat + document upload UI
-├── requirements.txt                 # Python dependencies
-├── .env.example                     # Safe environment variable template
-├── .gitignore                       # Ignores .env, .venv, caches, and IDE artifacts
-└── README.md                        # Project documentation
-```
+- **Authentication & Role Management:** Supabase Auth (`Sign Up`, `Sign In`, `Sign Out`, automatic token refresh, `Reset Password`), server-authoritative `public.user_profiles` (`user` / `admin`), `60s` TTL remote session revalidation, and an admin-only User Management panel (with zero access to other users' private documents).
+- **Database-Enforced Multi-Tenant Security:** User operations execute through Supabase PostgREST under the caller's Bearer JWT (`role = authenticated`) with PostgreSQL Row Level Security (`auth.uid()`), `SECURITY INVOKER` pgvector RPCs, `anon` denial (`401`/`403`/`42501`), and self-promotion prevention triggers.
+- **Hardened Ingestion & Resource Caps:** Extension, size (`10 MB` default, `50 MB` RPC ceiling), and binary magic-byte checks; in-memory PyMuPDF PDF extraction (`<= 200` pages, `<= 500,000` chars); token-aware overlapping chunking (`~800` tokens, `120` overlap, `<= 2,000` chunks); duplicate `(file_name, file_size)` detection; and `100`-chunk batched ingestion with interrupted-upload cleanup.
+- **Grounded RAG & Guardrails:** `pgvector` HNSW cosine similarity (`hnsw.iterative_scan = strict_order`, `Top-K = 3`, threshold `0.35`), `no_context` short-circuit (`0 ms` LLM), multi-line prompt-injection protection, XML-escaped context boundaries, `[S1]`/`[S2]` citation verification, fabricated citation rejection, centralized `AppError` taxonomy, and secret-redacted structured logging.
 
 ## Technology Stack
 
-- **Language**: Python 3.12+
-- **UI**: Streamlit (`1.68.0`)
-- **PDF Extraction**: PyMuPDF (`2.2`)
-- **Embeddings**: `sentence-transformers` (`6.3.0`) with `all-MiniLM-L6-v2` (local CPU, 384 dimensions)
-- **Local LLM**: Ollama `0.40.23` (`qwen2.5:1.5b`, `986 MB`, local CPU inference via `http://localhost:11434`)
-- **Database**: Supabase PostgreSQL + `pgvector` (`psycopg[binary]`, `pgvector`)
-- **Configuration & Testing**: `python-dotenv`, `requests`, Python `unittest`
+- **Language:** Python 3.12+
+- **Web UI:** Streamlit (`1.68.0`)
+- **Database & Vector Search:** Supabase PostgreSQL + `pgvector` (`0.8.2`, `vector(384)`, HNSW `vector_cosine_ops`)
+- **Document Extraction:** PyMuPDF (`2.2`, strictly in-memory PDF stream) + UTF-8/BOM TXT decoding
+- **Embeddings:** `sentence-transformers` (`6.3.0`) with `sentence-transformers/all-MiniLM-L6-v2` (local CPU, 384-d)
+- **Local LLM:** Ollama (`qwen2.5:1.5b`, local CPU HTTP API `http://localhost:11434`)
+- **HTTP, Config & Testing:** `requests`, `python-dotenv`, `psycopg[binary]` (migrations/CLI only), Python `unittest`
 
-## Prerequisites
+## Project Structure
 
-- Python 3.12+ installed
-- A Supabase project (Free tier) with `pgvector` enabled and `public.documents` / `public.document_chunks` tables created (with `embedding VECTOR(384)` and RLS enabled)
-
-## Environment Setup & Dependency Installation
-
-1. Create and verify the virtual environment (if not already present):
-   ```powershell
-   python -m venv .venv
-   ```
-2. Install dependencies using the virtual environment Python (works even if PowerShell script execution policy blocks `Activate.ps1`):
-   ```powershell
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   ```
-3. Configure `.env` from `.env.example` (never commit `.env`):
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-
-## Supabase Configuration
-
-Populate `.env` with your server-side Supabase PostgreSQL credentials:
-
-```ini
-SUPABASE_DB_HOST=your_supabase_db_host
-SUPABASE_DB_PORT=5432
-SUPABASE_DB_NAME=postgres
-SUPABASE_DB_USER=postgres
-SUPABASE_DB_PASSWORD=your_supabase_db_password
-SUPABASE_DB_SSLMODE=require
-
-# Supabase Auth & PostgREST (Phase 8 - never put service_role key here)
-SUPABASE_URL=https://your-project-ref.supabase.co
-SUPABASE_ANON_KEY=your_supabase_anon_publishable_key
-SUPABASE_AUTH_TIMEOUT_SECONDS=15
-
-EMBEDDING_MODEL_NAME=sentence-transformers/all-MiniLM-L6-v2
-MODEL_CACHE_DIR=.cache/models
-MAX_UPLOAD_SIZE_MB=10
-RETRIEVAL_TOP_K=3
-RETRIEVAL_SIMILARITY_THRESHOLD=0.35
-
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_MODEL=qwen2.5:1.5b
-OLLAMA_TIMEOUT_SECONDS=60
-OLLAMA_MAX_TOKENS=300
-OLLAMA_TEMPERATURE=0.1
-OLLAMA_NUM_CTX=2048
-OLLAMA_KEEP_ALIVE=5m
-RAG_MAX_CONTEXT_CHARS=3600
+```text
+rag-knowledge-assistant/
+├── demo/                            # Synthetic PDF/TXT demo corpus & expected Q&A guide
+├── docs/                            # Architecture diagrams, security, benchmarks & demo docs
+├── migrations/                      # Ordered SQL migrations (001–004) and rollbacks
+├── scripts/                         # Connection, RLS, E2E, admin CLI, and benchmark scripts
+├── src/
+│   ├── config.py                    # .env validation, ResourceLimitsConfig, service_role guard
+│   ├── database.py                  # SSL-enforced psycopg helper (CLI/migrations only)
+│   ├── exceptions.py                # Centralized AppError hierarchy & bounded idempotent retries
+│   ├── observability.py             # Secret-redacted structured logging, metrics & health checks
+│   ├── models/                      # AuthSession, UserProfile, DocumentRecord, RetrievedChunk, RagResponse
+│   ├── repositories/                # SupabaseRestClient, DocumentRepository, RetrievalRepository
+│   └── services/                    # Auth, Extractor, TextProcessor, Chunking, Embedding, Ingestion, Retrieval, PromptGuard, Ollama, Rag
+├── tests/                           # Automated unit, security, UI, error & resource tests
+├── app.py                           # Streamlit application entry point
+├── requirements.txt                 # Minimal direct dependencies
+├── .env.example                     # Safe placeholder environment template
+└── .gitignore                       # Excludes .env, .venv, .cache, restricted scripts & binaries
 ```
 
-Verify connectivity and schema:
+## Architecture, RAG Workflow & Security
+
+Detailed documentation and Mermaid diagrams are available in:
+- [Project Overview](docs/project-overview.md) & [System Architecture](docs/system-architecture.md)
+- [Data Flow (Ingestion, RAG & Error Recovery)](docs/data-flow.md) & [RAG Pipeline](docs/rag-pipeline.md)
+- [Database Design](docs/database-design.md) & [Security Architecture](docs/security-architecture.md)
+- [Performance Summary](docs/performance-summary.md) & [Complete Benchmark](docs/performance-benchmark.md)
+- [Demo Guide](docs/demo-guide.md) & [Interview Preparation](docs/interview-preparation.md)
+- [Phase 10 Final Report](docs/phase-10-final-report.md)
+
+## Local Installation & Setup
+
+### 1. Python Environment
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 2. Environment Configuration
+
+Copy `.env.example` to `.env` (never commit `.env`):
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Set your Supabase PostgreSQL and Auth/PostgREST values in `.env`:
+- `SUPABASE_DB_HOST`, `SUPABASE_DB_PORT`, `SUPABASE_DB_NAME`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD`, `SUPABASE_DB_SSLMODE=require` (server-side migrations/health checks/admin CLI only)
+- `SUPABASE_URL`, `SUPABASE_ANON_KEY` (publishable/anon key only—never `service_role`)
+- Optional `TEST_USER_A_EMAIL`, `TEST_USER_A_PASSWORD`, `TEST_USER_B_EMAIL`, `TEST_USER_B_PASSWORD` for running live E2E verification scripts
+
+### 3. Supabase Database Setup
+
+Apply the ordered, non-destructive SQL migrations in Supabase SQL Editor (or via SSL `psycopg`):
+1. `migrations/001_auth_ownership_rls.sql`
+2. `migrations/002_security_hardening.sql`
+3. `migrations/003_batched_ingestion.sql`
+4. `migrations/004_db_reliability.sql`
+
+Verify connectivity and `pgvector` schema:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/test_supabase_connection.py
 ```
 
-> **Security Note:** Direct PostgreSQL connections using a privileged role (such as `postgres`) can bypass Row Level Security (RLS). Keep `.env` and `src/database.py` strictly server-side and never expose database credentials in client/UI state.
-
-## Embedding Model Details
-
-- **Model**: `sentence-transformers/all-MiniLM-L6-v2`
-- **Inference**: Local CPU (`device="cpu"`), zero external/paid API calls
-- **Output**: L2-normalized `384`-dimensional vectors validated for dimension and finite values
-- **Caching**: Downloaded once to `MODEL_CACHE_DIR` (`.cache/models`) and cached in memory across batches and Streamlit reruns
-
-## How Document Ingestion Works
-
-1. **Validation & Extraction**: Checks extension (`.pdf`, `.txt`), file size (default 10 MB), content signatures, and extracts text page-by-page using PyMuPDF (from an isolated temporary directory) or UTF-8/UTF-8-BOM decoding.
-2. **Preprocessing**: Normalizes line endings, removes null/control characters, and collapses excessive whitespace while preserving paragraphs, code, URLs, and mathematical expressions.
-3. **Chunking**: Splits cleaned text into ~800-token chunks with ~120-token overlap using the `all-MiniLM-L6-v2` tokenizer without breaking words, tracking `chunk_index` and multi-page metadata (`page_numbers`, `start_page`, `end_page`).
-4. **Embedding**: Generates normalized 384-d vectors in batches on CPU.
-5. **Persistence**: Checks for duplicate `(file_name, file_size)` completed documents (unless re-ingestion is requested) and writes `public.documents` + `public.document_chunks` inside a single PostgreSQL transaction that rolls back cleanly on any failure.
-
-## Running the Application
+*(Optional) Promote an existing verified user to `admin` server-side:*
 
 ```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py
+.\.venv\Scripts\python.exe scripts/promote_admin.py --email user@example.com --role admin
 ```
 
-## Executing Tests & Verification
+### 4. Local Ollama Setup
 
-- **Run unit & UI tests (offline/mocked, 126 tests, no real Supabase credentials required):**
-  ```powershell
-  .\.venv\Scripts\python.exe -m unittest discover -s tests -v
-  ```
-- **Verify Supabase connectivity & schema (read-only):**
-  ```powershell
-  .\.venv\Scripts\python.exe scripts/test_supabase_connection.py
-  ```
-- **Run live PostgreSQL RLS & ownership verification (rolled-back transaction, 9/9 checks):**
-  ```powershell
-  .\.venv\Scripts\python.exe scripts/verify_rls_db.py
-  ```
-- **Run live two-user Supabase Auth + PostgREST + Ollama RAG E2E verification:**
-  ```powershell
-  .\.venv\Scripts\python.exe scripts/verify_e2e_phase8_auth.py
-  ```
-- **Run live end-to-end RAG verification & performance benchmark:**
-  ```powershell
-  .\.venv\Scripts\python.exe scripts/verify_e2e_rag.py
-  .\.venv\Scripts\python.exe scripts/benchmark_rag.py
-  ```
+```powershell
+ollama serve
+ollama pull qwen2.5:1.5b
+```
 
-### Phase 9 Verification Summary
+## Running the Application & Portfolio Demo
 
-- **PASS:** `126/126` automated regression tests (`48.427s`), live PostgreSQL RLS (`9/9` checks via `scripts/verify_rls_db.py`), live two-user Auth + PostgREST + Ollama RAG E2E (`scripts/verify_e2e_phase8_auth.py`), multi-chunk RAG benchmark (`scripts/benchmark_rag.py`), Streamlit `/_stcore/health` (`200 ok`), Ollama `qwen2.5:1.5b` health check, clean database (`0` synthetic docs/chunks), and Git deferred (`Test-Path .git == False`). See [docs/final-acceptance-report.md](docs/final-acceptance-report.md).
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.port 8501 --server.headless true
+```
+
+Open **http://localhost:8501** and follow [docs/demo-guide.md](docs/demo-guide.md) using the synthetic documents and questions in `demo/`.
+
+## Executing Tests & Live Verification
+
+```powershell
+# 1. Automated offline unit, security, resource, error, and UI tests
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# 2. Live Supabase PostgreSQL & pgvector check (read-only)
+.\.venv\Scripts\python.exe scripts/test_supabase_connection.py
+
+# 3. Live PostgreSQL RLS & privilege-escalation suite (rolled-back transaction)
+.\.venv\Scripts\python.exe scripts/verify_rls_db.py
+
+# 4. Live two-user Auth + PostgREST + Ollama RAG E2E verification
+.\.venv\Scripts\python.exe scripts/verify_e2e_phase8_auth.py
+
+# 5. Live authenticated single-user ingestion / retrieval / RAG checks
+.\.venv\Scripts\python.exe scripts/verify_e2e_ingestion.py
+.\.venv\Scripts\python.exe scripts/verify_e2e_retrieval.py
+.\.venv\Scripts\python.exe scripts/verify_e2e_rag.py
+
+# 6. Live RAG latency & memory benchmark
+.\.venv\Scripts\python.exe scripts/benchmark_rag.py
+```
 
 ## Known Limitations
 
-- **Local Ollama Prerequisite**: Live answer generation requires [Ollama](https://ollama.com) installed and running locally with a pulled model (e.g., `ollama pull qwen2.5:1.5b`). Without Ollama running, ingestion and retrieval still work, and chat reports `Local LLM unavailable`.
-- **Scanned / Image-Only PDFs**: OCR is not included; PDFs without an extractable text layer raise a clear error.
-- **Duplicate Detection**: Duplicate detection checks `(file_name, file_size)` for completed records rather than full-file SHA-256 in the database schema (no schema modifications are made).
-- **Similarity Threshold Tuning**: The default `SIMILARITY_THRESHOLD = 0.35` is an initial experimental baseline and should be tuned using an evaluation dataset.
-- **First-Run Model Download**: The first execution downloads `all-MiniLM-L6-v2` (~90 MB) into `.cache/models` before running offline.
-
-## Troubleshooting
-
-- **PowerShell `Activate.ps1` blocked (`PSSecurityException`)**: Run commands directly via `.\.venv\Scripts\python.exe ...` or use Command Prompt with `.venv\Scripts\activate.bat`.
-- **Slow first run**: Downloading `all-MiniLM-L6-v2` happens once; subsequent runs reuse `.cache/models`.
-- **Supabase connection error**: Verify `.env` values (`SUPABASE_DB_HOST`, `SUPABASE_DB_PASSWORD`, `SUPABASE_DB_SSLMODE=require`) and run `scripts/test_supabase_connection.py`.
+- **Local Ollama Prerequisite:** Live answer generation requires Ollama running locally (`ollama serve`) with `qwen2.5:1.5b` pulled. When unavailable, ingestion and retrieval still function and chat reports an actionable recovery message.
+- **CPU Inference Latency:** On 16 GB RAM CPU-only hardware, `qwen2.5:1.5b` generation takes ~2.5s–19s depending on prompt length, and cold PyTorch/`all-MiniLM-L6-v2` loading takes ~23s–50s once per server process (amortized by `@st.cache_resource`).
+- **Scanned / Image-Only PDFs:** OCR is intentionally excluded; PDFs without an extractable text layer raise `NoExtractableTextError`.
+- **Duplicate Detection Scope:** Checks `(file_name, file_size)` for completed records rather than full-file SHA-256 in the database schema.
+- **Similarity Threshold Baseline:** `RETRIEVAL_SIMILARITY_THRESHOLD=0.35` is an initial experimental baseline tunable per domain.
+- **Rate Limiting:** Streamlit relies on Supabase Auth's built-in rate limits rather than a custom reverse-proxy rate limiter.

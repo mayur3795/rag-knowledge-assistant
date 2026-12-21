@@ -288,6 +288,44 @@ class TestStreamlitAppUI(unittest.TestCase):
         self.assertIn("unexpected internal error", warnings.lower())
         self.assertNotIn("internal-secret-stack-token", warnings)
 
+    def test_delete_document_clears_upload_signature_and_shows_notice(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com")
+        mock_auth = _mock_auth_service()
+        doc_id = "44444444-4444-4444-4444-444444444444"
+        doc_a = DocumentRecord(
+            id=doc_id,
+            file_name="policy.pdf",
+            file_type="pdf",
+            file_size=1024,
+            status="completed",
+            created_at=datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc),
+            chunk_count=2,
+        )
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.side_effect = [[doc_a], []]
+        mock_ingestion.delete_user_document.return_value = True
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=_mock_rag_service()),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.session_state["last_upload_signature"] = "user-a:policy.pdf:1024:abc"
+            at.session_state["last_ingestion_result"] = MagicMock(document_id=doc_id, status="completed")
+            at.run(timeout=15)
+            del_btn = next(b for b in at.button if b.key == "delete_doc_btn")
+            del_btn.click().run(timeout=15)
+
+        self.assertFalse(at.exception)
+        mock_ingestion.delete_user_document.assert_called_once_with(session_a, doc_id)
+        self.assertNotIn("last_upload_signature", at.session_state)
+        self.assertNotIn("last_ingestion_result", at.session_state)
+        self.assertTrue(any("Document deleted." in s.value for s in at.success))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,11 @@ _NO_ANSWER_PHRASES: tuple[str, ...] = (
     "insufficient information in the provided",
     "not mentioned in the provided",
     "cannot answer this question from the provided",
+    "does not contain any details",
+    "do not contain any details",
+    "does not contain any information",
+    "do not contain any information",
+    "provided information does not contain",
 )
 
 

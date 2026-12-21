@@ -96,6 +96,7 @@ def _reset_user_session_data(*, clear_auth: bool = False) -> None:
         "cached_documents_error",
         "last_upload_signature",
         "last_ingestion_result",
+        "doc_action_notice",
         "session_owner_user_id",
     ]
     if clear_auth:
@@ -279,6 +280,9 @@ def _render_ingested_documents(
     header_col.subheader("Your Documents")
     refresh_clicked = action_col.button("Refresh", key="refresh_documents_btn")
 
+    if st.session_state.get("doc_action_notice"):
+        st.success(st.session_state.pop("doc_action_notice"))
+
     documents, load_error = _load_documents_cached(
         service,
         session,
@@ -330,7 +334,13 @@ def _render_ingested_documents(
                 st.error("Unable to delete document due to an unexpected internal error.")
             else:
                 if deleted:
-                    st.success("Document deleted.")
+                    last_res: IngestionResult | None = st.session_state.get("last_ingestion_result")
+                    if last_res is not None and last_res.document_id == target_id:
+                        st.session_state.pop("last_ingestion_result", None)
+                        st.session_state.pop("last_upload_signature", None)
+                    else:
+                        st.session_state.pop("last_upload_signature", None)
+                    st.session_state["doc_action_notice"] = "Document deleted."
                     _load_documents_cached(service, session, force_refresh=True)
                     st.rerun()
                 else:

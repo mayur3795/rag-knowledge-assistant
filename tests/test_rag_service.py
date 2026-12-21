@@ -288,6 +288,27 @@ class TestRagService(unittest.TestCase):
         self.assertIn("[S99]", res.invalid_citations_filtered)
         self.assertIn("invented.txt", res.invalid_citations_filtered)
 
+    def test_llm_refusal_phrasing_normalizes_to_no_context(self) -> None:
+        mock_ret = MagicMock()
+        mock_ret.retrieve.return_value = RetrievalResponse(
+            query="What is the 2027 stock ticker?",
+            results=[_chunk("d1", "product.pdf", 0, "NovaDesk Suite overview.")],
+            top_k=3,
+            similarity_threshold=0.35,
+            duration_seconds=0.02,
+        )
+        llm = _mock_llm(
+            "The provided information does not contain any details about the 2027 stock ticker. [S1]"
+        )
+
+        svc = RagService(retrieval_service=mock_ret, llm_service=llm, auth_validator=_pass_auth)
+        res = svc.answer_question("What is the 2027 stock ticker?", auth_session=_make_session())
+
+        self.assertEqual(res.status, "no_context")
+        self.assertFalse(res.has_sufficient_context)
+        self.assertEqual(res.answer, INSUFFICIENT_CONTEXT_ANSWER)
+        self.assertEqual(res.citations, [])
+
 
 if __name__ == "__main__":
     unittest.main()

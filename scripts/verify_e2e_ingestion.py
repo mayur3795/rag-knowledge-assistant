@@ -1,23 +1,28 @@
-"""Live end-to-end integration verification for the document ingestion pipeline.
+"""Live end-to-end integration verification for the authenticated document ingestion pipeline.
 
-Creates a clearly identified synthetic multi-page PDF in memory, runs the full
-ingestion pipeline (extraction -> cleaning -> chunking -> local CPU embedding ->
-Supabase persistence), verifies stored database rows and vector dimensions, tests
-duplicate detection, and safely deletes only the synthetic test document.
+Creates a clearly identified synthetic multi-page PDF in memory, signs in as
+`TEST_USER_A_EMAIL`, runs the full ingestion pipeline (extraction -> cleaning ->
+chunking -> local CPU embedding -> Supabase RLS-enforced persistence), verifies
+stored database rows and vector dimensions, tests duplicate detection, and
+safely deletes only the synthetic test document.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pymupdf
+from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.database import db_connection
+from src.config import DEFAULT_ENV_PATH, ConfigurationError, load_supabase_auth_config
+from src.database import close_reusable_connection, db_connection
+from src.services.auth_service import AuthService
 from src.services.ingestion_service import IngestionService
 
 SYNTHETIC_TEST_FILENAME = "__e2e_test_mini_knowledge_ai__.pdf"
@@ -50,16 +55,32 @@ def _build_synthetic_pdf() -> bytes:
 
 
 def run_e2e_verification() -> int:
-    """Execute live E2E ingestion, verify persisted records, and clean up safely."""
-    service = IngestionService()
+    """Execute live authenticated E2E ingestion, verify persisted records, and clean up safely."""
+    load_dotenv(dotenv_path=DEFAULT_ENV_PATH, override=False)
+    try:
+        auth_cfg = load_supabase_auth_config()
+    except ConfigurationError as exc:
+        print(f"[BLOCKED] {exc}")
+        return 2
+
+    email = os.getenv("TEST_USER_A_EMAIL", "").strip()
+    password = os.getenv("TEST_USER_A_PASSWORD", "")
+    if not email or not password:
+        print("[BLOCKED] TEST_USER_A_EMAIL and TEST_USER_A_PASSWORD must be set in .env.")
+        return 2
+
+    auth_service = AuthService(auth_cfg)
+    session = auth_service.sign_in(email, password)
+    service = IngestionService(auth_service=auth_service)
     pdf_bytes = _build_synthetic_pdf()
     created_doc_id: str | None = None
 
     try:
-        print("[STEP 1] Running full ingestion pipeline on synthetic 2-page PDF...")
+        print("[STEP 1] Running full authenticated ingestion pipeline on synthetic 2-page PDF...")
         result = service.ingest_document(
             SYNTHETIC_TEST_FILENAME,
             pdf_bytes,
+            auth_session=session,
             allow_duplicate=True,
         )
         if result.status != "completed" or not result.document_id:
@@ -78,14 +99,19 @@ def run_e2e_verification() -> int:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT file_name, file_type, file_size, status
+                    SELECT file_name, file_type, file_size, status, user_id::text
                     FROM public.documents
                     WHERE id = %s;
                     """,
                     (created_doc_id,),
                 )
                 doc_row = cur.fetchone()
-                if not doc_row or doc_row[0] != SYNTHETIC_TEST_FILENAME or doc_row[3] != "completed":
+                if (
+                    not doc_row
+                    or doc_row[0] != SYNTHETIC_TEST_FILENAME
+                    or doc_row[3] != "completed"
+                    or doc_row[4] != session.user_id
+                ):
                     print(f"[FAIL] Unexpected document row: {doc_row}")
                     return 1
                 print(f"[OK] Verified public.documents row: status={doc_row[3]}, size={doc_row[2]}")
@@ -126,6 +152,7 @@ def run_e2e_verification() -> int:
         dup_result = service.ingest_document(
             SYNTHETIC_TEST_FILENAME,
             pdf_bytes,
+            auth_session=session,
             allow_duplicate=False,
         )
         if not dup_result.is_duplicate or dup_result.document_id != created_doc_id:
@@ -137,7 +164,7 @@ def run_e2e_verification() -> int:
     finally:
         if created_doc_id is not None:
             print(f"[STEP 4] Cleaning up synthetic test document {created_doc_id}...")
-            deleted = service.repository.delete_document(created_doc_id)
+            deleted = service.delete_user_document(session, created_doc_id)
             with db_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -146,6 +173,8 @@ def run_e2e_verification() -> int:
                     )
                     remaining = cur.fetchone()[0]
             print(f"[OK] Cleanup complete (deleted={deleted}, remaining_rows={remaining}).")
+        auth_service.sign_out(session)
+        close_reusable_connection()
 
 
 if __name__ == "__main__":

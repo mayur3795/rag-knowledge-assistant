@@ -1,0 +1,16 @@
+ApexCloud Engineering Knowledge Base (Synthetic Demo Document)
+
+1. Workspace Quotas and Upload Limits
+- Supported document formats are PDF (.pdf) and UTF-8 plain text (.txt).
+- Maximum upload size per file is 10 MB by default (configurable up to 50 MB server ceiling).
+- Maximum PDF page limit is 200 pages and maximum extracted text is 500,000 characters.
+- Uploaded files are validated for magic byte signatures to block disguised executables or archives.
+
+2. Chunking and Vector Indexing Defaults
+- Documents are normalized and split into overlapping chunks of up to 800 tokens with 120-token overlap.
+- Local CPU embeddings use sentence-transformers/all-MiniLM-L6-v2 generating normalized 384-dimensional vectors.
+- Semantic retrieval defaults to Top-K = 3 and similarity threshold = 0.35 using pgvector HNSW cosine distance.
+
+3. Support Escalation Window
+- Standard technical inquiries are triaged within 4 business hours by the Platform Reliability team.
+- Critical security incidents (suspected token exposure or RLS policy anomaly) require immediate credential rotation within 15 minutes.
