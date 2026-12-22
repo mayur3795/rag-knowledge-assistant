@@ -635,6 +635,54 @@ def get_opaque_session_store() -> _OpaqueSessionStore:
     return _OpaqueSessionStore()
 
 
+class _OriginalDocumentStore:
+    """Bounded in-memory cache of uploaded PDF/TXT bytes keyed strictly by (user_id, document_id).
+
+    Only served AFTER PostgreSQL RLS confirms the caller owns `document_id`.
+    """
+
+    def __init__(self, *, max_entries: int = 20, max_total_bytes: int = 40 * 1024 * 1024) -> None:
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[str, str], tuple[str, str, bytes]] = OrderedDict()
+        self._total_bytes = 0
+        self._max_entries = max_entries
+        self._max_total_bytes = max_total_bytes
+
+    def put(self, user_id: str, document_id: str, file_name: str, file_type: str, data: bytes) -> None:
+        if not user_id or not document_id or not data or len(data) > self._max_total_bytes:
+            return
+        key = (user_id, document_id)
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old[2])
+            self._entries[key] = (file_name, file_type.lower(), bytes(data))
+            self._total_bytes += len(data)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries or self._total_bytes > self._max_total_bytes:
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= len(evicted[2])
+
+    def get(self, user_id: str, document_id: str) -> tuple[str, str, bytes] | None:
+        with self._lock:
+            item = self._entries.get((user_id, document_id))
+            if item is not None:
+                self._entries.move_to_end((user_id, document_id))
+            return item
+
+    def delete(self, user_id: str, document_id: str) -> None:
+        with self._lock:
+            old = self._entries.pop((user_id, document_id), None)
+            if old is not None:
+                self._total_bytes -= len(old[2])
+
+
+@st.cache_resource
+def get_original_document_store() -> _OriginalDocumentStore:
+    """Return process-wide bounded original-file preview cache (RLS-gated on read)."""
+    return _OriginalDocumentStore()
+
+
 def _get_cookie_controller() -> Any | None:
     """Create a per-run CookieController bound to the app origin (safe on Streamlit Cloud)."""
     try:
@@ -773,6 +821,7 @@ def _reset_user_session_data(*, clear_auth: bool = False) -> None:
         "last_upload_signatures",
         "last_ingestion_result",
         "last_batch_results",
+        "pending_quick_prompt",
         "uploader_nonce",
         "doc_action_notice",
         "session_owner_user_id",
@@ -1060,6 +1109,7 @@ def _render_ingested_documents(
                             r for r in batch_res if r.document_id != target_id
                         ]
                     st.session_state["doc_action_notice"] = "Document deleted."
+                    get_original_document_store().delete(session.user_id, target_id)
                     _load_documents_cached(service, session, force_refresh=True)
                     st.rerun()
                 else:
@@ -1164,10 +1214,48 @@ def _render_source_viewer(
     st.subheader(f"Source Document: {doc.file_name}")
     badge_txt = f"Highlighted target: {', '.join(target_desc)}" if target_desc else "Full indexed text"
     st.caption(f"{doc.file_type.upper()} • {_format_file_size(doc.file_size)} • {len(chunks)} chunks • {badge_txt}")
-    st.info(
-        "Displayed from your private indexed chunks with sequential line numbers (RLS-enforced). "
-        "Original uploaded binary files are not stored on the server."
-    )
+
+    # Serve original PDF/TXT preview & download ONLY after PostgreSQL RLS above verified ownership.
+    orig = get_original_document_store().get(session.user_id, clean_doc_id)
+    reconstructed_text = "\n\n".join(str(ch.get("content", "")) for ch in chunks)
+    if orig is not None:
+        orig_name, orig_type, orig_bytes = orig
+        mime = "application/pdf" if orig_type == "pdf" else "text/plain; charset=utf-8"
+        st.download_button(
+            f"Download Original {orig_type.upper()} ({orig_name})",
+            data=orig_bytes,
+            file_name=orig_name,
+            mime=mime,
+            key="viewer_download_orig_btn",
+        )
+        if orig_type == "pdf":
+            import base64
+
+            b64_pdf = base64.b64encode(orig_bytes).decode("ascii")
+            page_hash = f"#page={target_page}" if target_page is not None else ""
+            with st.expander("Original PDF Preview", expanded=True):
+                components.html(
+                    f'<iframe src="data:application/pdf;base64,{b64_pdf}{page_hash}" '
+                    'width="100%" height="560" style="border:1px solid rgba(148,163,184,0.28);border-radius:8px;"></iframe>',
+                    height=580,
+                )
+        else:
+            with st.expander("Original Text File Preview", expanded=True):
+                st.code(orig_bytes.decode("utf-8", errors="replace"), language=None)
+    else:
+        txt_download_name = Path(doc.file_name).stem + "_extracted.txt"
+        st.download_button(
+            "Download Full Extracted Text (.txt)",
+            data=reconstructed_text.encode("utf-8"),
+            file_name=txt_download_name,
+            mime="text/plain; charset=utf-8",
+            key="viewer_download_txt_btn",
+        )
+        st.info(
+            "Displayed from your private indexed chunks with sequential line numbers (RLS-enforced). "
+            "Original binary PDF/TXT files uploaded before this server session are not stored in PostgreSQL; "
+            "re-uploading the file in this session enables inline original PDF preview and download."
+        )
 
     line_counter = 1
     scrolled_anchor = False
@@ -1532,6 +1620,11 @@ def _render_graph_explorer_tab(session: AuthSession) -> None:
         )
 
 
+def _queue_quick_prompt(prompt_text: str) -> None:
+    """Persist a clicked quick-prompt across Streamlit reruns so it never gets dropped."""
+    st.session_state["pending_quick_prompt"] = prompt_text
+
+
 def _render_chat_tab(
     rag_service: RagService,
     session: AuthSession,
@@ -1543,6 +1636,11 @@ def _render_chat_tab(
         st.session_state["chat_messages"] = []
 
     messages: list[dict[str, Any]] = st.session_state["chat_messages"]
+
+    # Pick up any quick prompt queued by an on_click callback before deciding what to show.
+    queued_prompt = st.session_state.pop("pending_quick_prompt", None)
+    if pending_query is None and isinstance(queued_prompt, str) and queued_prompt.strip():
+        pending_query = queued_prompt.strip()
 
     if not has_documents:
         st.info(
@@ -1557,13 +1655,18 @@ def _render_chat_tab(
         st.caption("Quick prompts:")
         q_cols = st.columns(3)
         suggestions = [
-            "Summarize the key points in my documents",
-            "What policies or rules are mentioned?",
-            "How does the technical architecture work?",
+            "What are the remote work and meal reimbursement policies?",
+            "How does Orion Search Engine handle vector indexing?",
+            "What policies or rules are mentioned in my documents?",
         ]
         for idx, (col, prompt_text) in enumerate(zip(q_cols, suggestions)):
-            if col.button(prompt_text, key=f"quick_prompt_{idx}", width="stretch"):
-                pending_query = prompt_text
+            col.button(
+                prompt_text,
+                key=f"quick_prompt_{idx}",
+                width="stretch",
+                on_click=_queue_quick_prompt,
+                args=(prompt_text,),
+            )
 
     for msg in messages:
         with st.chat_message(msg["role"]):
@@ -1791,6 +1894,14 @@ def _render_upload_tab(
                     return []
 
                 sig_map[upload_signature] = result
+                if result.status == "completed" and result.document_id and not result.is_duplicate:
+                    get_original_document_store().put(
+                        session.user_id,
+                        result.document_id,
+                        result.file_name,
+                        result.file_type,
+                        raw_bytes,
+                    )
                 st.session_state["last_upload_signature"] = upload_signature
                 st.session_state["last_ingestion_result"] = result
                 batch_results.append(result)

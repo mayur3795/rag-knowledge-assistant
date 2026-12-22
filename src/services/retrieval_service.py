@@ -134,16 +134,28 @@ class RetrievalService:
             document_id=document_id,
         )
 
+        # Deduplicate both by (document_id, chunk_index) and by content fingerprint
+        # so re-uploaded identical documents never produce duplicate [S1]/[S2] citations.
+        import hashlib
+
         filtered: list[RetrievedChunk] = []
         seen_keys: set[tuple[str, int]] = set()
-        for chunk in raw_chunks:
+        seen_content_keys: set[tuple[str, int, str]] = set()
+        for chunk in sorted(raw_chunks, key=lambda item: item.similarity, reverse=True):
             key = (chunk.document_id, chunk.chunk_index)
-            if key in seen_keys or chunk.similarity < similarity_threshold:
+            norm_text = " ".join(chunk.content.split()).lower()
+            content_hash = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()[:16]
+            content_key = (chunk.file_name.strip().lower(), chunk.chunk_index, content_hash)
+            if (
+                key in seen_keys
+                or content_key in seen_content_keys
+                or chunk.similarity < similarity_threshold
+            ):
                 continue
             seen_keys.add(key)
+            seen_content_keys.add(content_key)
             filtered.append(chunk)
 
-        filtered.sort(key=lambda item: item.similarity, reverse=True)
         return filtered[:top_k]
 
     @staticmethod

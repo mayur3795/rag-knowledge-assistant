@@ -166,6 +166,18 @@ class TestStreamlitAppUI(unittest.TestCase):
 
         mock_rag = _mock_rag_service()
         mock_rag.answer_question.return_value = RagResponse(
+            query="What are the remote work and meal reimbursement policies?",
+            answer="Employees may work remotely up to **3 days per week** [S1].",
+            citations=[],
+            has_sufficient_context=True,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=1,
+            status="success",
+            retrieval_latency_ms=42.0,
+            llm_latency_ms=120.0,
+            total_latency_ms=162.0,
+        )
+        mock_rag.answer_question.return_value = RagResponse(
             query="How are embeddings stored?",
             answer="Embeddings are stored in Supabase pgvector [S1].",
             citations=[
@@ -344,6 +356,18 @@ class TestStreamlitAppUI(unittest.TestCase):
         mock_ingestion.list_user_documents.return_value = []
         mock_rag = _mock_rag_service()
         mock_rag.answer_question.return_value = RagResponse(
+            query="What are the remote work and meal reimbursement policies?",
+            answer="Employees may work remotely up to **3 days per week** [S1].",
+            citations=[],
+            has_sufficient_context=True,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=1,
+            status="success",
+            retrieval_latency_ms=42.0,
+            llm_latency_ms=120.0,
+            total_latency_ms=162.0,
+        )
+        mock_rag.answer_question.return_value = RagResponse(
             query="Ping?",
             answer="Pong.",
             citations=[],
@@ -388,6 +412,18 @@ class TestStreamlitAppUI(unittest.TestCase):
         mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
         mock_ingestion.list_user_documents.return_value = []
         mock_rag = _mock_rag_service()
+        mock_rag.answer_question.return_value = RagResponse(
+            query="What are the remote work and meal reimbursement policies?",
+            answer="Employees may work remotely up to **3 days per week** [S1].",
+            citations=[],
+            has_sufficient_context=True,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=1,
+            status="success",
+            retrieval_latency_ms=42.0,
+            llm_latency_ms=120.0,
+            total_latency_ms=162.0,
+        )
         mock_rag.answer_question.return_value = RagResponse(
             query="Secret?",
             answer="Unable to retrieve relevant documents right now. Please try again shortly.",
@@ -696,6 +732,55 @@ class TestStreamlitAppUI(unittest.TestCase):
         store.delete(sid3)
         self.assertIsNot(lock_a, store.get_refresh_lock(sid3))
         store.delete(sid3)
+
+    def test_quick_prompt_on_click_queues_and_executes_cleanly(self) -> None:
+        session_a = _make_session("user-a", "alice@example.com")
+        doc_a = DocumentRecord(
+            id="88888888-8888-8888-8888-888888888888",
+            file_name="company_policy.pdf",
+            file_type="pdf",
+            file_size=1024,
+            status="completed",
+            created_at=datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
+            chunk_count=2,
+        )
+        mock_auth = _mock_auth_service()
+        mock_ingestion = MagicMock()
+        mock_ingestion.max_file_size_bytes = 10 * 1024 * 1024
+        mock_ingestion.list_user_documents.return_value = [doc_a]
+        mock_rag = _mock_rag_service()
+        mock_rag.answer_question.return_value = RagResponse(
+            query="What are the remote work and meal reimbursement policies?",
+            answer="Employees may work remotely up to **3 days per week** [S1].",
+            citations=[],
+            has_sufficient_context=True,
+            model_name="qwen2.5:1.5b",
+            retrieval_count=1,
+            status="success",
+            retrieval_latency_ms=42.0,
+            llm_latency_ms=120.0,
+            total_latency_ms=162.0,
+        )
+
+        with (
+            patch("src.services.auth_service.AuthService", return_value=mock_auth),
+            patch("src.services.embedding_service.EmbeddingService", return_value=MagicMock()),
+            patch("src.services.ingestion_service.IngestionService", return_value=mock_ingestion),
+            patch("src.services.rag_service.RagService", return_value=mock_rag),
+        ):
+            at = AppTest.from_file(APP_PATH)
+            at.session_state["auth_session"] = session_a
+            at.session_state["session_owner_user_id"] = "user-a"
+            at.run(timeout=20)
+            at.button(key="quick_prompt_0").click().run(timeout=20)
+
+        self.assertFalse(at.exception)
+        self.assertEqual(mock_rag.answer_question.call_count, 1)
+        called_prompt = mock_rag.answer_question.call_args.args[0]
+        self.assertIn("remote work", called_prompt.lower())
+        self.assertIsNone(at.session_state.get("pending_quick_prompt"))
+        self.assertEqual(len(at.session_state["chat_messages"]), 2)
+        self.assertFalse(any(b.key and b.key.startswith("quick_prompt_") for b in at.button))
 
 
 if __name__ == "__main__":
