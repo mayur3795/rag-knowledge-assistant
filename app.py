@@ -286,6 +286,7 @@ def _render_hero_badges(provider_label: str | None = None) -> None:
         '<span class="mka-badge mka-badge-green">Multi-User RLS</span>'
         '<span class="mka-badge">all-MiniLM-L6-v2 (384-d)</span>'
         '<span class="mka-badge">pgvector HNSW</span>'
+        '<span class="mka-badge">Neo4j GraphRAG</span>'
         f'<span class="mka-badge">{llm_pill}</span>'
         '<span class="mka-badge">Verified Citations</span>'
         "</div>",
@@ -463,14 +464,78 @@ def get_auth_service() -> AuthService:
 
 
 @st.cache_resource
+def get_graph_client() -> Any | None:
+    """Create and cache a lazy Neo4jClient (returns None if disabled or unconfigured)."""
+    try:
+        from src.graph.graph_config import GraphConfig
+        from src.graph.neo4j_client import Neo4jClient
+
+        cfg = GraphConfig.from_env()
+        if not cfg.enabled or not cfg.password:
+            return None
+        return Neo4jClient(cfg)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Graph client unavailable (%s); Vector RAG remains active.", type(exc).__name__)
+        return None
+
+
+@st.cache_resource
 def get_ingestion_service() -> IngestionService:
     """Create and cache a stateless IngestionService with validated resource limits."""
     limits = load_resource_limits_config(load_env=True)
+    graph_client = get_graph_client()
+    graph_ing = None
+    graph_del = None
+    if graph_client is not None:
+        try:
+            from src.graph.entity_extractor import OllamaEntityExtractor
+            from src.graph.graph_deletion_service import GraphDeletionService
+            from src.graph.graph_ingestion_service import GraphIngestionService
+            from src.graph.graph_repository import GraphRepository
+
+            repo = GraphRepository(graph_client)
+            extractor = OllamaEntityExtractor(create_llm_service())
+            graph_ing = GraphIngestionService(
+                repository=repo,
+                extractor=extractor,
+                extraction_version=graph_client.config.extraction_version,
+            )
+            graph_del = GraphDeletionService(repo)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Graph ingestion hooks skipped (%s).", type(exc).__name__)
     return IngestionService(
         embedding_service=get_shared_embedding_service(),
         auth_service=get_auth_service(),
         resource_limits=limits,
+        graph_ingestion_service=graph_ing,
+        graph_deletion_service=graph_del,
     )
+
+
+@st.cache_resource
+def get_graph_retrieval_service() -> Any | None:
+    """Create and cache a GraphRetrievalService with PostgreSQL RLS ownership validation."""
+    graph_client = get_graph_client()
+    if graph_client is None:
+        return None
+    try:
+        from src.graph.graph_repository import GraphRepository
+        from src.graph.graph_retrieval_service import GraphRetrievalService
+
+        ingestion_svc = get_ingestion_service()
+        repo = GraphRepository(graph_client)
+        return GraphRetrievalService(
+            repository=repo,
+            chunk_fetcher=lambda sess, doc_id: ingestion_svc.get_user_document_chunks(
+                sess,
+                doc_id,
+                verify_remote=False,
+            ),
+            max_hops=graph_client.config.max_hops,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Graph retrieval service unavailable (%s).", type(exc).__name__)
+        return None
 
 
 @st.cache_resource
@@ -481,6 +546,7 @@ def get_rag_service() -> RagService:
     retrieval_service = RetrievalService(
         embedding_service=embedding_service,
         auth_service=auth_service,
+        graph_retrieval_service=get_graph_retrieval_service(),
     )
     llm_service = create_llm_service()
     return RagService(
@@ -901,10 +967,11 @@ def _render_ingestion_summary(result: IngestionResult) -> None:
     col3.metric("Embedding Dim", result.embedding_dimension)
     col4.metric("Status", result.status.capitalize())
 
+    graph_part = f" | Graph: `{result.graph_status}`" if getattr(result, "graph_status", None) else ""
     st.caption(
         f"File: `{result.file_name}` | "
         f"Document ID: `{result.document_id or 'N/A'}` | "
-        f"Duration: `{result.duration_seconds:.2f}s`"
+        f"Duration: `{result.duration_seconds:.2f}s`{graph_part}"
     )
 
 
@@ -1221,6 +1288,24 @@ def _render_sidebar(
                     st.rerun()
 
         st.divider()
+        st.markdown("### Retrieval Strategy")
+        _mode_options = {
+            "Vector RAG": "vector",
+            "Graph RAG": "graph",
+            "Hybrid GraphRAG": "hybrid",
+        }
+        _current_mode = str(st.session_state.get("retrieval_mode", "vector"))
+        _default_idx = list(_mode_options.values()).index(_current_mode) if _current_mode in _mode_options.values() else 0
+        _selected_label = st.radio(
+            "Select retrieval mode",
+            options=list(_mode_options.keys()),
+            index=_default_idx,
+            key="retrieval_mode_radio",
+            label_visibility="collapsed",
+        )
+        st.session_state["retrieval_mode"] = _mode_options[_selected_label]
+
+        st.divider()
         st.markdown("### System Status")
         raw_provider = getattr(rag_service.llm_service, "provider_name", "ollama")
         provider_label = (raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else "ollama").capitalize()
@@ -1239,6 +1324,7 @@ def _render_sidebar(
             st.session_state["system_health_report"] = collect_system_health(
                 llm_service=rag_service.llm_service,
                 embedding_service=rag_service.retrieval_service.embedding_service,
+                graph_client=get_graph_client(),
                 check_supabase_auth=True,
             )
 
@@ -1263,6 +1349,187 @@ def _render_sidebar(
             if isinstance(active_id, str) and active_id:
                 get_chat_history_store().clear_thread(session.user_id, active_id)
             st.session_state["chat_messages"] = []
+
+
+def _render_graph_details(entities: list[str], paths: list[str], *, mode: str = "vector", fallback_used: bool = False) -> None:
+    """Display compact entity and multi-hop relationship evidence under an answer."""
+    if fallback_used:
+        st.caption("ℹ️ Neo4j graph unavailable — automatically fell back to Vector RAG.")
+    if not entities and not paths:
+        return
+    with st.expander(f"Knowledge Graph Evidence ({len(entities)} entities, {len(paths)} paths)", expanded=False):
+        st.caption(f"Strategy used: `{mode}`")
+        if entities:
+            st.markdown("**Entities:** " + ", ".join(f"`{e}`" for e in entities[:15]))
+        if paths:
+            st.markdown("**Relationship Paths:**")
+            for p_str in paths[:10]:
+                st.markdown(f"- `{p_str}`")
+
+
+def _build_graph_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
+    """Render a lightweight, zero-dependency inline SVG graph for Streamlit Graph Explorer."""
+    import math
+
+    width, height = 760, 380
+    cx, cy = width / 2, height / 2
+    shown_nodes = nodes[:24]
+    if not shown_nodes:
+        return ""
+    radius = min(width, height) * 0.36
+    colors = {
+        "PERSON": "#60A5FA",
+        "ORGANIZATION": "#F59E0B",
+        "TECHNOLOGY": "#34D399",
+        "PRODUCT": "#A78BFA",
+        "LOCATION": "#F472B6",
+        "CONCEPT": "#38BDF8",
+        "PROCESS": "#FB923C",
+        "EVENT": "#F87171",
+    }
+    coords: dict[str, tuple[float, float]] = {}
+    for idx, node in enumerate(shown_nodes):
+        angle = (2 * math.pi * idx) / max(1, len(shown_nodes)) - math.pi / 2
+        coords[str(node["id"])] = (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
+
+    edge_svg: list[str] = []
+    for edge in edges[:48]:
+        src = coords.get(str(edge.get("source_id")))
+        tgt = coords.get(str(edge.get("target_id")))
+        if src is None or tgt is None:
+            continue
+        mx, my = (src[0] + tgt[0]) / 2, (src[1] + tgt[1]) / 2
+        r_label = html.escape(str(edge.get("relationship_type", "")), quote=True)
+        edge_svg.append(
+            f'<line x1="{src[0]:.1f}" y1="{src[1]:.1f}" x2="{tgt[0]:.1f}" y2="{tgt[1]:.1f}" '
+            'stroke="#64748B" stroke-width="1.4" stroke-opacity="0.7" />'
+            f'<text x="{mx:.1f}" y="{my - 4:.1f}" fill="#94A3B8" font-size="9" text-anchor="middle">{r_label}</text>'
+        )
+
+    node_svg: list[str] = []
+    for node in shown_nodes:
+        nid = str(node["id"])
+        x, y = coords[nid]
+        ntype = str(node.get("type", "CONCEPT"))
+        color = colors.get(ntype, "#818CF8")
+        raw_label = str(node.get("label", ""))
+        short_label = raw_label if len(raw_label) <= 18 else raw_label[:16] + "…"
+        safe_label = html.escape(short_label, quote=True)
+        safe_title = html.escape(f"{raw_label} ({ntype})", quote=True)
+        node_svg.append(
+            f'<g><title>{safe_title}</title>'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="18" fill="{color}" fill-opacity="0.22" stroke="{color}" stroke-width="2" />'
+            f'<text x="{x:.1f}" y="{y + 30:.1f}" fill="#E2E8F0" font-size="10" text-anchor="middle">{safe_label}</text>'
+            "</g>"
+        )
+
+    return (
+        f'<svg viewBox="0 0 {width} {height}" width="100%" '
+        'style="background:#0F172A;border:1px solid rgba(148,163,184,0.22);border-radius:10px;">'
+        + "".join(edge_svg)
+        + "".join(node_svg)
+        + "</svg>"
+    )
+
+
+def _render_graph_explorer_tab(session: AuthSession) -> None:
+    """Render user-scoped Neo4j knowledge graph explorer (never exposes Neo4j Browser)."""
+    st.subheader("Knowledge Graph Explorer")
+    st.caption(
+        "Private tenant-scoped view of entities and relationships extracted from your own documents. "
+        "Neo4j Browser remains bound strictly to localhost and is never exposed publicly."
+    )
+
+    graph_retrieval = get_graph_retrieval_service()
+    if graph_retrieval is None:
+        st.info(
+            "Local Neo4j Community Edition is not configured or currently disabled. "
+            "Start it locally with `docker compose -f docker-compose.neo4j.yml up -d` and set "
+            "`NEO4J_PASSWORD` in your local `.env` to enable Graph Explorer. Vector RAG remains fully active."
+        )
+        return
+
+    try:
+        full_payload = graph_retrieval.get_explorer_payload(auth_session=session, limit=80)
+    except Exception as exc:  # noqa: BLE001
+        st.warning(
+            f"Unable to reach local Neo4j ({type(exc).__name__}). "
+            "Vector RAG remains fully available while Neo4j is offline."
+        )
+        return
+
+    if not full_payload.documents and not full_payload.nodes:
+        st.info("No graph entities indexed for your account yet. Upload a document with Neo4j running to build your knowledge graph.")
+        return
+
+    f1, f2 = st.columns(2)
+    doc_choices = {"All Documents": None}
+    for doc in full_payload.documents:
+        doc_choices[f"{doc['file_name']} ({doc['chunk_count']} chunks)"] = doc["document_id"]
+    selected_doc_label = f1.selectbox("Filter by Document", options=list(doc_choices.keys()), key="gx_doc_filter")
+    type_choices = ["All Types"] + list(full_payload.entity_types)
+    selected_type_label = f2.selectbox("Filter by Entity Type", options=type_choices, key="gx_type_filter")
+
+    selected_doc_id = doc_choices[selected_doc_label]
+    selected_entity_type = None if selected_type_label == "All Types" else selected_type_label
+
+    if selected_doc_id is not None or selected_entity_type is not None:
+        try:
+            payload = graph_retrieval.get_explorer_payload(
+                auth_session=session,
+                document_id=selected_doc_id,
+                entity_type=selected_entity_type,
+                limit=80,
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.warning(f"Graph filter query failed ({type(exc).__name__}).")
+            return
+    else:
+        payload = full_payload
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Documents", len(full_payload.documents))
+    k2.metric("Entities Shown", len(payload.nodes))
+    k3.metric("Relationships Shown", len(payload.edges))
+
+    svg_html = _build_graph_svg(payload.nodes, payload.edges)
+    if svg_html:
+        st.markdown(svg_html, unsafe_allow_html=True)
+        if len(payload.nodes) > 24:
+            st.caption(f"Showing first 24 of {len(payload.nodes)} entities in the visual diagram. Full list below.")
+
+    if payload.nodes:
+        st.markdown("**Entities**")
+        st.dataframe(
+            [
+                {
+                    "Entity": n["label"],
+                    "Type": n["type"],
+                    "Documents": ", ".join(n.get("source_files") or []),
+                    "References": ", ".join(n.get("source_refs") or []),
+                }
+                for n in payload.nodes
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+    if payload.edges:
+        st.markdown("**Relationships**")
+        st.dataframe(
+            [
+                {
+                    "Source": e["source_name"],
+                    "Relationship": e["relationship_type"],
+                    "Target": e["target_name"],
+                    "Confidence": f"{e['confidence']:.2f}",
+                    "Source Reference": e.get("source_reference") or e.get("file_name", ""),
+                }
+                for e in payload.edges
+            ],
+            width="stretch",
+            hide_index=True,
+        )
 
 
 def _render_chat_tab(
@@ -1307,6 +1574,12 @@ def _render_chat_tab(
 
             if msg["role"] == "assistant":
                 _render_citations(msg.get("citations", []))
+                _render_graph_details(
+                    msg.get("graph_entities", []),
+                    msg.get("graph_paths", []),
+                    mode=str(msg.get("retrieval_mode", "vector")),
+                    fallback_used=bool(msg.get("fallback_used", False)),
+                )
                 if msg.get("metrics"):
                     st.caption(msg["metrics"])
 
@@ -1324,13 +1597,22 @@ def _render_chat_tab(
     with st.chat_message("user"):
         st.markdown(cleaned_query)
 
+    selected_mode = str(st.session_state.get("retrieval_mode", "vector"))
     with st.chat_message("assistant"):
         with st.spinner("Retrieving relevant context and generating grounded answer..."):
-            response: RagResponse = rag_service.answer_question(
-                cleaned_query,
-                auth_session=session,
-                verify_remote=False,
-            )
+            if selected_mode == "vector":
+                response: RagResponse = rag_service.answer_question(
+                    cleaned_query,
+                    auth_session=session,
+                    verify_remote=False,
+                )
+            else:
+                response = rag_service.answer_question(
+                    cleaned_query,
+                    auth_session=session,
+                    verify_remote=False,
+                    retrieval_mode=selected_mode,
+                )
 
         if response.status == "error":
             lowered_err = response.answer.lower()
@@ -1366,8 +1648,14 @@ def _render_chat_tab(
             for c in response.citations
         ]
         _render_citations(serialized_citations)
+        r_mode = str(getattr(response, "retrieval_mode", selected_mode))
+        r_entities = list(getattr(response, "graph_entities", []) or [])
+        r_paths = list(getattr(response, "graph_paths", []) or [])
+        r_fallback = bool(getattr(response, "fallback_used", False))
+        _render_graph_details(r_entities, r_paths, mode=r_mode, fallback_used=r_fallback)
 
         metrics_text = (
+            f"Strategy: `{r_mode}` | "
             f"Retrieval: `{response.retrieval_latency_ms:.0f} ms` | "
             f"LLM: `{response.llm_latency_ms:.0f} ms` | "
             f"Total: `{response.total_latency_ms:.0f} ms` | "
@@ -1382,6 +1670,10 @@ def _render_chat_tab(
             "status": response.status,
             "citations": serialized_citations,
             "metrics": metrics_text,
+            "retrieval_mode": r_mode,
+            "graph_entities": r_entities,
+            "graph_paths": r_paths,
+            "fallback_used": r_fallback,
         }
     )
     get_chat_history_store().save_messages(session.user_id, active_chat_id, messages)
@@ -1812,16 +2104,21 @@ def main() -> None:
     submitted_query = st.chat_input("Ask a question about your uploaded documents...")
 
     if is_admin:
-        chat_tab, upload_tab, admin_tab = st.tabs(
-            ["Ask Questions", "Upload & Manage Documents", "Admin Panel"]
+        chat_tab, upload_tab, graph_tab, admin_tab = st.tabs(
+            ["Ask Questions", "Upload & Manage Documents", "Graph Explorer", "Admin Panel"]
         )
         with admin_tab:
             _render_admin_tab(auth_service, active_session)
     else:
-        chat_tab, upload_tab = st.tabs(["Ask Questions", "Upload & Manage Documents"])
+        chat_tab, upload_tab, graph_tab = st.tabs(
+            ["Ask Questions", "Upload & Manage Documents", "Graph Explorer"]
+        )
 
     with upload_tab:
         documents = _render_upload_tab(ingestion_service, active_session)
+
+    with graph_tab:
+        _render_graph_explorer_tab(active_session)
 
     with chat_tab:
         _render_chat_tab(

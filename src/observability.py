@@ -190,6 +190,7 @@ def collect_system_health(
     *,
     llm_service: Any | None = None,
     embedding_service: Any | None = None,
+    graph_client: Any | None = None,
     check_supabase_auth: bool = True,
     check_db_tcp: bool = False,
 ) -> SystemHealthReport:
@@ -277,6 +278,18 @@ def collect_system_health(
             )
         else:
             components.append(ComponentHealth(provider_name, False, "Service unavailable"))
+
+    # 6. Optional Neo4j Community Edition knowledge graph health check
+    if graph_client is not None:
+        try:
+            from src.graph.graph_health import check_graph_health
+
+            g_health = check_graph_health(graph_client)
+            components.append(ComponentHealth("neo4j_graph", g_health.available, g_health.detail))
+        except Exception as exc:  # noqa: BLE001
+            components.append(
+                ComponentHealth("neo4j_graph", False, f"Unavailable ({type(exc).__name__})")
+            )
 
     overall = all(c.healthy for c in components)
     return SystemHealthReport(

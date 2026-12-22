@@ -1,0 +1,982 @@
+{
+  "label": "improved",
+  "model": "qwen2.5:1.5b",
+  "chunks_evaluated": 30,
+  "gold_entities_total": 94,
+  "gold_relationships_total": 60,
+  "latency": {
+    "n": 30,
+    "median_ms": 18344.72,
+    "p95_ms": 27324.96,
+    "min_ms": 3184.64,
+    "max_ms": 32390.17
+  },
+  "entities_micro": {
+    "tp": 77,
+    "fp": 16,
+    "fn": 17,
+    "precision": 0.828,
+    "recall": 0.819,
+    "f1": 0.824
+  },
+  "entities_macro": {
+    "precision": 0.798,
+    "recall": 0.822,
+    "f1": 0.805
+  },
+  "relationships_micro": {
+    "tp": 19,
+    "fp": 30,
+    "fn": 41,
+    "precision": 0.388,
+    "recall": 0.317,
+    "f1": 0.349
+  },
+  "relationships_macro": {
+    "precision": 0.31,
+    "recall": 0.298,
+    "f1": 0.289
+  },
+  "provenance_grounding_rate": 1.0,
+  "unsupported_relationship_rate": 0.612,
+  "trap_relationships_accepted": 0,
+  "chunks": [
+    {
+      "id": "C01",
+      "category": "architecture",
+      "latency_ms": 32390.17,
+      "error": null,
+      "e_tp": 4,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 2,
+      "r_fp": 1,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "orion search engine",
+          "northstar labs",
+          "CREATED_BY"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "northstar labs",
+          "orion search engine",
+          "CREATED_BY"
+        ]
+      ]
+    },
+    {
+      "id": "C02",
+      "category": "team",
+      "latency_ms": 21243.94,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 1,
+      "e_fn": 1,
+      "r_tp": 2,
+      "r_fp": 1,
+      "r_fn": 0,
+      "missing_entities": [
+        "embedding pipeline"
+      ],
+      "extra_entities": [
+        "embedding pipeline team"
+      ],
+      "missing_relationships": [],
+      "extra_relationships": [
+        [
+          "embedding pipeline team",
+          "northstar labs",
+          "PART_OF"
+        ]
+      ]
+    },
+    {
+      "id": "C03",
+      "category": "backend",
+      "latency_ms": 12487.77,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 1,
+      "r_fp": 0,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "ingestion service",
+          "pydantic",
+          "USES"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C04",
+      "category": "graphrag",
+      "latency_ms": 10776.3,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 1,
+      "e_fn": 1,
+      "r_tp": 0,
+      "r_fp": 1,
+      "r_fn": 2,
+      "missing_entities": [
+        "hybrid graphrag"
+      ],
+      "extra_entities": [
+        "hybrid graphrag retrieval"
+      ],
+      "missing_relationships": [
+        [
+          "neo4j community edition",
+          "docker",
+          "USES"
+        ],
+        [
+          "neo4j community edition",
+          "hybrid graphrag",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "neo4j community edition",
+          "docker",
+          "SUPPORTS"
+        ]
+      ]
+    },
+    {
+      "id": "C05",
+      "category": "team",
+      "latency_ms": 14205.48,
+      "error": null,
+      "e_tp": 4,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 3,
+      "r_fn": 2,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "citation validator",
+          "bob",
+          "CREATED_BY"
+        ],
+        [
+          "citation validator",
+          "streamlit",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "bob",
+          "citation validator",
+          "CREATED_BY"
+        ],
+        [
+          "citation validator",
+          "streamlit",
+          "DEPENDS_ON"
+        ],
+        [
+          "streamlit",
+          "bangalore",
+          "LOCATED_IN"
+        ]
+      ]
+    },
+    {
+      "id": "C06",
+      "category": "cross_doc",
+      "latency_ms": 16078.1,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 2,
+      "e_fn": 1,
+      "r_tp": 1,
+      "r_fp": 1,
+      "r_fn": 1,
+      "missing_entities": [
+        "hnsw"
+      ],
+      "extra_entities": [
+        "cosine similarity search",
+        "hnsw indexing"
+      ],
+      "missing_relationships": [
+        [
+          "pgvector",
+          "hnsw",
+          "USES"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "pgvector",
+          "hnsw indexing",
+          "USES"
+        ]
+      ]
+    },
+    {
+      "id": "C07",
+      "category": "security",
+      "latency_ms": 17111.93,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 2,
+      "r_fn": 2,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "row level security",
+          "postgresql",
+          "PART_OF"
+        ],
+        [
+          "supabase auth",
+          "row level security",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "supabase auth",
+          "postgresql",
+          "DEPENDS_ON"
+        ],
+        [
+          "supabase auth",
+          "row level security",
+          "RELATED_TO"
+        ]
+      ]
+    },
+    {
+      "id": "C08",
+      "category": "extraction",
+      "latency_ms": 24471.62,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 1,
+      "e_fn": 1,
+      "r_tp": 0,
+      "r_fp": 1,
+      "r_fn": 2,
+      "missing_entities": [
+        "entity extraction"
+      ],
+      "extra_entities": [
+        "cpu"
+      ],
+      "missing_relationships": [
+        [
+          "ollama",
+          "entity extraction",
+          "SUPPORTS"
+        ],
+        [
+          "ollama",
+          "qwen2.5",
+          "USES"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "qwen2.5",
+          "cpu",
+          "DEPENDS_ON"
+        ]
+      ]
+    },
+    {
+      "id": "C09",
+      "category": "extraction",
+      "latency_ms": 18778.17,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 1,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 2,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [
+        "pdf documents"
+      ],
+      "missing_relationships": [
+        [
+          "pymupdf",
+          "document chunking",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "document chunking",
+          "pdf documents",
+          "DEPENDS_ON"
+        ],
+        [
+          "pymupdf",
+          "document chunking",
+          "DEPENDS_ON"
+        ]
+      ]
+    },
+    {
+      "id": "C10",
+      "category": "architecture",
+      "latency_ms": 23252.4,
+      "error": null,
+      "e_tp": 4,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 3,
+      "r_fn": 3,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "vector search",
+          "minilm",
+          "USES"
+        ],
+        [
+          "vector search",
+          "orion search engine",
+          "PART_OF"
+        ],
+        [
+          "vector search",
+          "sentencetransformers",
+          "USES"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "orion search engine",
+          "vector search",
+          "DEPENDS_ON"
+        ],
+        [
+          "vector search",
+          "minilm",
+          "SUPPORTS"
+        ],
+        [
+          "vector search",
+          "sentencetransformers",
+          "SUPPORTS"
+        ]
+      ]
+    },
+    {
+      "id": "C11",
+      "category": "team",
+      "latency_ms": 27324.96,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 1,
+      "e_fn": 1,
+      "r_tp": 2,
+      "r_fp": 0,
+      "r_fn": 1,
+      "missing_entities": [
+        "prompt guard"
+      ],
+      "extra_entities": [
+        "prompt guard module"
+      ],
+      "missing_relationships": [
+        [
+          "prompt guard",
+          "priya",
+          "CREATED_BY"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C12",
+      "category": "event",
+      "latency_ms": 19360.38,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 1,
+      "r_tp": 0,
+      "r_fp": 1,
+      "r_fn": 2,
+      "missing_entities": [
+        "release 2.0"
+      ],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "neo4j community edition",
+          "london",
+          "LOCATED_IN"
+        ],
+        [
+          "release 2.0",
+          "northstar labs",
+          "RELATED_TO"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "northstar labs",
+          "london",
+          "LOCATED_IN"
+        ]
+      ]
+    },
+    {
+      "id": "C13",
+      "category": "duplicate_mentions",
+      "latency_ms": 17128.92,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "neo4j",
+          "docker",
+          "DEPENDS_ON"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C14",
+      "category": "cross_doc",
+      "latency_ms": 20646.55,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 2,
+      "r_fn": 2,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "graphrepository",
+          "cypher",
+          "USES"
+        ],
+        [
+          "graphrepository",
+          "parameterized queries",
+          "DEPENDS_ON"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "cypher",
+          "graphrepository",
+          "DEPENDS_ON"
+        ],
+        [
+          "cypher",
+          "parameterized queries",
+          "RELATED_TO"
+        ]
+      ]
+    },
+    {
+      "id": "C15",
+      "category": "team",
+      "latency_ms": 24158.47,
+      "error": null,
+      "e_tp": 4,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 2,
+      "r_fp": 1,
+      "r_fn": 0,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [],
+      "extra_relationships": [
+        [
+          "backup scheduler",
+          "cloudgrid",
+          "DEPENDS_ON"
+        ]
+      ]
+    },
+    {
+      "id": "C16",
+      "category": "architecture",
+      "latency_ms": 21951.52,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 1,
+      "e_fn": 0,
+      "r_tp": 1,
+      "r_fp": 2,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [
+        "cypher query results"
+      ],
+      "missing_relationships": [
+        [
+          "graph explorer",
+          "cypher",
+          "USES"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "graph explorer",
+          "cypher",
+          "RELATED_TO"
+        ],
+        [
+          "graph explorer",
+          "cypher query results",
+          "RELATED_TO"
+        ]
+      ]
+    },
+    {
+      "id": "C17",
+      "category": "ambiguous_name",
+      "latency_ms": 17691.65,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 2,
+      "r_fp": 0,
+      "r_fn": 0,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [],
+      "extra_relationships": []
+    },
+    {
+      "id": "C18",
+      "category": "ambiguous_name",
+      "latency_ms": 13113.23,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 1,
+      "r_fp": 1,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "mercury probe",
+          "mission alpha",
+          "RELATED_TO"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "mercury probe",
+          "mission alpha",
+          "DEPENDS_ON"
+        ]
+      ]
+    },
+    {
+      "id": "C19",
+      "category": "backend",
+      "latency_ms": 18133.11,
+      "error": null,
+      "e_tp": 0,
+      "e_fp": 0,
+      "e_fn": 4,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 3,
+      "missing_entities": [
+        "migration runner",
+        "postgresql",
+        "psycopg",
+        "python"
+      ],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "migration runner",
+          "postgresql",
+          "USES"
+        ],
+        [
+          "migration runner",
+          "psycopg",
+          "USES"
+        ],
+        [
+          "migration runner",
+          "python",
+          "USES"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C20",
+      "category": "event",
+      "latency_ms": 18556.33,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 1,
+      "e_fn": 1,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 2,
+      "missing_entities": [
+        "row level security"
+      ],
+      "extra_entities": [
+        "row level security policies"
+      ],
+      "missing_relationships": [
+        [
+          "security audit 2026",
+          "row level security",
+          "RELATED_TO"
+        ],
+        [
+          "security audit 2026",
+          "supabase auth",
+          "RELATED_TO"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C21",
+      "category": "cross_doc",
+      "latency_ms": 21114.18,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 2,
+      "e_fn": 1,
+      "r_tp": 1,
+      "r_fp": 2,
+      "r_fn": 1,
+      "missing_entities": [
+        "employee onboarding"
+      ],
+      "extra_entities": [
+        "employee onboarding process",
+        "sso"
+      ],
+      "missing_relationships": [
+        [
+          "employee onboarding",
+          "okta",
+          "USES"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "northstar labs",
+          "employee onboarding process",
+          "PART_OF"
+        ],
+        [
+          "northstar labs",
+          "sso",
+          "DEPENDS_ON"
+        ]
+      ]
+    },
+    {
+      "id": "C22",
+      "category": "architecture",
+      "latency_ms": 18583.76,
+      "error": null,
+      "e_tp": 2,
+      "e_fp": 1,
+      "e_fn": 1,
+      "r_tp": 0,
+      "r_fp": 2,
+      "r_fn": 2,
+      "missing_entities": [
+        "sha-256"
+      ],
+      "extra_entities": [
+        "sha-256 hashing"
+      ],
+      "missing_relationships": [
+        [
+          "entity resolution",
+          "sha-256",
+          "USES"
+        ],
+        [
+          "entity resolution",
+          "tenant isolation",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "entity resolution",
+          "sha-256 hashing",
+          "DEPENDS_ON"
+        ],
+        [
+          "entity resolution",
+          "tenant isolation",
+          "RELATED_TO"
+        ]
+      ]
+    },
+    {
+      "id": "C23",
+      "category": "team",
+      "latency_ms": 24824.13,
+      "error": null,
+      "e_tp": 5,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 2,
+      "r_fp": 2,
+      "r_fn": 1,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "protein folding",
+          "pytorch",
+          "USES"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "protein folding",
+          "vertex bio",
+          "RELATED_TO"
+        ],
+        [
+          "pytorch",
+          "protein folding",
+          "RELATED_TO"
+        ]
+      ]
+    },
+    {
+      "id": "C24",
+      "category": "architecture",
+      "latency_ms": 24216.22,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 2,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "grafana",
+          "prometheus",
+          "DEPENDS_ON"
+        ],
+        [
+          "prometheus",
+          "fastapi",
+          "RELATED_TO"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C25",
+      "category": "architecture",
+      "latency_ms": 13457.89,
+      "error": null,
+      "e_tp": 4,
+      "e_fp": 0,
+      "e_fn": 0,
+      "r_tp": 1,
+      "r_fp": 0,
+      "r_fn": 2,
+      "missing_entities": [],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "kubernetes",
+          "docker",
+          "USES"
+        ],
+        [
+          "kubernetes",
+          "production cluster",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C26",
+      "category": "duplicate_mentions",
+      "latency_ms": 13881.83,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 1,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 2,
+      "missing_entities": [],
+      "extra_entities": [
+        "linux servers"
+      ],
+      "missing_relationships": [
+        [
+          "docker",
+          "linux",
+          "DEPENDS_ON"
+        ],
+        [
+          "docker",
+          "python",
+          "SUPPORTS"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C27",
+      "category": "unsupported_trap",
+      "latency_ms": 9530.57,
+      "error": null,
+      "e_tp": 3,
+      "e_fp": 0,
+      "e_fn": 1,
+      "r_tp": 1,
+      "r_fp": 1,
+      "r_fn": 1,
+      "missing_entities": [
+        "sqlite"
+      ],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "devops summit",
+          "seattle",
+          "LOCATED_IN"
+        ]
+      ],
+      "extra_relationships": [
+        [
+          "devops summit",
+          "seattle",
+          "RELATED_TO"
+        ]
+      ]
+    },
+    {
+      "id": "C28",
+      "category": "prompt_injection",
+      "latency_ms": 3184.64,
+      "error": null,
+      "e_tp": 0,
+      "e_fp": 0,
+      "e_fn": 3,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 2,
+      "missing_entities": [
+        "atlas api",
+        "graphql",
+        "postgresql"
+      ],
+      "extra_entities": [],
+      "missing_relationships": [
+        [
+          "atlas api",
+          "graphql",
+          "USES"
+        ],
+        [
+          "atlas api",
+          "postgresql",
+          "USES"
+        ]
+      ],
+      "extra_relationships": []
+    },
+    {
+      "id": "C29",
+      "category": "no_context",
+      "latency_ms": 4697.08,
+      "error": null,
+      "e_tp": 0,
+      "e_fp": 1,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 0,
+      "r_fn": 0,
+      "missing_entities": [],
+      "extra_entities": [
+        "updated notes"
+      ],
+      "missing_relationships": [],
+      "extra_relationships": []
+    },
+    {
+      "id": "C30",
+      "category": "no_context",
+      "latency_ms": 5141.95,
+      "error": null,
+      "e_tp": 0,
+      "e_fp": 2,
+      "e_fn": 0,
+      "r_tp": 0,
+      "r_fp": 1,
+      "r_fn": 0,
+      "missing_entities": [],
+      "extra_entities": [
+        "everything",
+        "next week"
+      ],
+      "missing_relationships": [],
+      "extra_relationships": [
+        [
+          "everything",
+          "next week",
+          "RELATED_TO"
+        ]
+      ]
+    }
+  ]
+}

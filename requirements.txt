@@ -12,3 +12,6 @@ pgvector>=0.3.6
 PyMuPDF>=1.24.0
 sentence-transformers>=3.0.0
 numpy>=1.26.0
+
+# Phase 12 Hybrid GraphRAG (local Neo4j Community Edition driver)
+neo4j>=5.25.0,<6.0.0

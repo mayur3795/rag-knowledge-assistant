@@ -107,6 +107,11 @@ class RetrievalResponse:
     top_k: int
     similarity_threshold: float
     duration_seconds: float = 0.0
+    retrieval_mode: str = "vector"
+    graph_evidence: list[dict[str, Any]] = field(default_factory=list)
+    graph_entities: list[str] = field(default_factory=list)
+    graph_paths: list[str] = field(default_factory=list)
+    fallback_used: bool = False
 
     @property
     def total_results(self) -> int:
@@ -128,6 +133,10 @@ class RetrievalResponse:
             "top_k": self.top_k,
             "similarity_threshold": self.similarity_threshold,
             "duration_seconds": self.duration_seconds,
+            "retrieval_mode": self.retrieval_mode,
+            "graph_entities": list(self.graph_entities),
+            "graph_paths": list(self.graph_paths),
+            "fallback_used": self.fallback_used,
         }
 
 
