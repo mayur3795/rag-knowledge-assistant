@@ -496,15 +496,18 @@ def _session_token_fingerprint(session: AuthSession) -> str:
 
 
 class _OpaqueSessionStore:
-    """Thread-safe bounded in-memory map: random opaque cookie ID -> AuthSession.
+    """Thread-safe bounded server-side session registry backing Supabase Auth cookies.
 
-    Zero JWTs, refresh tokens, or emails are ever placed in browser cookies or URLs.
-    If the server container restarts, entries clear safely and users sign in again.
+    Maps a random 256-bit opaque cookie handle (`mka_rag_sid_7f3c`) to the real
+    Supabase `AuthSession` (access + refresh tokens strictly in server memory).
+    Provides per-handle locks so simultaneous multi-tab token refreshes cannot
+    race and invalidate rotated Supabase refresh tokens.
     """
 
     def __init__(self, *, max_entries: int = SESSION_STORE_MAX_ENTRIES, ttl_seconds: int = SESSION_COOKIE_TTL_SECONDS) -> None:
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, tuple[AuthSession, float]] = OrderedDict()
+        self._refresh_locks: dict[str, threading.Lock] = {}
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
 
@@ -520,8 +523,13 @@ class _OpaqueSessionStore:
         with self._lock:
             self._entries[sid] = (session, expires)
             self._entries.move_to_end(sid)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            self._refresh_locks.setdefault(sid, threading.Lock())
+            while len(self._users_overflow_check()) > self._max_entries:
+                evicted_sid, _ = self._entries.popitem(last=False)
+                self._refresh_locks.pop(evicted_sid, None)
+
+    def _users_overflow_check(self) -> OrderedDict[str, tuple[AuthSession, float]]:
+        return self._entries
 
     def get(self, sid: str | None) -> AuthSession | None:
         if not sid or not isinstance(sid, str):
@@ -534,15 +542,25 @@ class _OpaqueSessionStore:
             session, expires = item
             if now >= expires:
                 self._entries.pop(sid, None)
+                self._refresh_locks.pop(sid, None)
                 return None
             self._entries.move_to_end(sid)
             return session
+
+    def get_refresh_lock(self, sid: str) -> threading.Lock:
+        with self._lock:
+            lock = self._refresh_locks.get(sid)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[sid] = lock
+            return lock
 
     def delete(self, sid: str | None) -> None:
         if not sid:
             return
         with self._lock:
             self._entries.pop(sid, None)
+            self._refresh_locks.pop(sid, None)
 
 
 @st.cache_resource
@@ -665,6 +683,7 @@ def _persist_session_cookie(session: AuthSession) -> None:
         existing_sid = store.create(session)
         st.session_state["opaque_session_id"] = existing_sid
     st.session_state["pending_cookie_action"] = ("set", existing_sid)
+    st.session_state["auth_event"] = "SIGNED_IN"
 
 
 def _clear_persisted_session_cookie() -> None:
@@ -1598,6 +1617,133 @@ def _render_admin_tab(auth_service: AuthService, session: AuthSession) -> None:
             st.rerun()
 
 
+def _reconcile_auth_session(
+    auth_service: AuthService,
+    cookie_controller: Any | None,
+) -> tuple[AuthSession | None, str]:
+    """Centralized Supabase Auth session restoration, cross-tab sync, and refresh.
+
+    Handles browser refresh (`F5`), opening new tabs, simultaneous tab refreshes
+    (serialized per opaque handle), cross-tab sign-out invalidation, and transient
+    network errors (never logging users out on temporary network blips).
+
+    Returns `(active_session_or_none, event_name)`.
+    """
+    store = get_opaque_session_store()
+    raw_session: AuthSession | None = st.session_state.get("auth_session")
+    existing_sid = st.session_state.get("opaque_session_id")
+    restored_from_cookie = False
+    adopted_rotated_token = False
+
+    # 1. Cross-tab sign-out & token-rotation sync for already-loaded tabs.
+    if raw_session is not None and isinstance(existing_sid, str) and existing_sid:
+        shared_session = store.get(existing_sid)
+        if shared_session is None:
+            # Another tab signed out (or session expired in store) -> sync logout here immediately.
+            _reset_user_session_data(clear_auth=True)
+            _emit_pending_cookie_action(cookie_controller)
+            st.session_state["auth_notice"] = "You have been signed out."
+            st.session_state["auth_event"] = "SIGNED_OUT"
+            return None, "SIGNED_OUT"
+        if shared_session.access_token != raw_session.access_token:
+            # Another tab rotated the Supabase token pair -> adopt the latest tokens.
+            raw_session = shared_session
+            st.session_state["auth_session"] = shared_session
+            adopted_rotated_token = True
+
+    # 2. Initial load / F5 refresh / new tab -> restore via HTTP cookie or CookieController.
+    if raw_session is None:
+        cookie_sid = _read_session_cookie(cookie_controller)
+        if cookie_sid:
+            stored_session = store.get(cookie_sid)
+            if stored_session is not None:
+                raw_session = stored_session
+                st.session_state["opaque_session_id"] = cookie_sid
+                existing_sid = cookie_sid
+                restored_from_cookie = True
+                st.session_state["_cookie_hydration_pending"] = False
+            else:
+                st.session_state["pending_cookie_action"] = ("clear", "")
+                _emit_pending_cookie_action(cookie_controller)
+                st.session_state["auth_event"] = "SESSION_INVALID"
+                return None, "SESSION_INVALID"
+        elif cookie_controller is not None:
+            # Wait up to one rerun for CookieController's React iframe to deliver cookies.
+            try:
+                raw_all = cookie_controller.getAll()
+            except Exception:  # noqa: BLE001
+                raw_all = {}
+            hydrated_once = bool(st.session_state.get("_cookie_hydration_checked"))
+            # Only pause on a real empty dict (not a MagicMock in offline unit tests).
+            if isinstance(raw_all, dict) and not raw_all and not hydrated_once:
+                st.session_state["_cookie_hydration_checked"] = True
+                # Give real browser iframe one tick to post back cookies on F5/new tab.
+                time.sleep(0.25)
+                st.rerun()
+
+    if raw_session is None:
+        st.session_state["auth_event"] = "INITIAL_SESSION"
+        return None, "INITIAL_SESSION"
+
+    # 3. Validate/refresh with Supabase Auth (serialized per handle to avoid multi-tab races).
+    verify_remote = True if restored_from_cookie else _should_verify_session_remotely(raw_session)
+    lock_sid = existing_sid if isinstance(existing_sid, str) and existing_sid else None
+    lock = store.get_refresh_lock(lock_sid) if lock_sid else None
+
+    try:
+        if lock is not None and (verify_remote or raw_session.is_expired()):
+            with lock:
+                latest = store.get(lock_sid)
+                if latest is not None and latest.access_token != raw_session.access_token and not latest.is_expired():
+                    active_session = latest
+                    event = "TOKEN_REFRESHED"
+                else:
+                    candidate = latest if latest is not None else raw_session
+                    was_expired = candidate.is_expired()
+                    active_session = auth_service.validate_session(candidate, verify_remote=verify_remote)
+                    if lock_sid:
+                        store.put(lock_sid, active_session)
+                    event = (
+                        "TOKEN_REFRESHED"
+                        if (adopted_rotated_token or was_expired or active_session.access_token != candidate.access_token)
+                        else "INITIAL_SESSION"
+                    )
+        else:
+            was_expired = raw_session.is_expired()
+            active_session = auth_service.validate_session(raw_session, verify_remote=verify_remote)
+            if lock_sid:
+                store.put(lock_sid, active_session)
+            event = (
+                "TOKEN_REFRESHED"
+                if (adopted_rotated_token or was_expired or active_session.access_token != raw_session.access_token)
+                else "INITIAL_SESSION"
+            )
+
+        st.session_state["auth_session"] = active_session
+        st.session_state["auth_event"] = event
+        if verify_remote:
+            _mark_session_remotely_verified(active_session)
+        return active_session, event
+    except (SessionExpiredError, AccountDisabledError) as exc:
+        _reset_user_session_data(clear_auth=True)
+        _emit_pending_cookie_action(cookie_controller)
+        st.session_state["auth_notice"] = str(exc)
+        st.session_state["auth_event"] = "SESSION_INVALID"
+        return None, "SESSION_INVALID"
+    except AuthenticationError as exc:
+        # Preserve Supabase session during transient network failures instead of forced logout.
+        if getattr(exc, "retryable", False) and not raw_session.is_expired():
+            logger.warning("Transient auth network error; preserving session (%s).", type(exc).__name__)
+            st.warning("Temporary connection issue verifying your session. Your login was preserved—please retry shortly.")
+            st.session_state["auth_event"] = "NETWORK_ERROR"
+            return raw_session, "NETWORK_ERROR"
+        _reset_user_session_data(clear_auth=True)
+        _emit_pending_cookie_action(cookie_controller)
+        st.session_state["auth_notice"] = str(exc)
+        st.session_state["auth_event"] = "SESSION_INVALID"
+        return None, "SESSION_INVALID"
+
+
 def main() -> None:
     """Render the Mini Knowledge AI Multi-User RAG Assistant."""
     st.set_page_config(
@@ -1617,40 +1763,8 @@ def main() -> None:
     )
 
     auth_service = get_auth_service()
-    raw_session: AuthSession | None = st.session_state.get("auth_session")
-    restored_from_cookie = False
-
-    # Restore Supabase Auth session across browser refreshes & new tabs via opaque handle.
-    if raw_session is None:
-        cookie_sid = _read_session_cookie(cookie_controller)
-        if cookie_sid:
-            stored_session = get_opaque_session_store().get(cookie_sid)
-            if stored_session is not None:
-                raw_session = stored_session
-                st.session_state["opaque_session_id"] = cookie_sid
-                restored_from_cookie = True
-            else:
-                st.session_state["pending_cookie_action"] = ("clear", "")
-                _emit_pending_cookie_action(cookie_controller)
-
-    if raw_session is None:
-        _render_hero_badges()
-        _render_auth_screen(auth_service)
-        return
-
-    verify_remote = True if restored_from_cookie else _should_verify_session_remotely(raw_session)
-    try:
-        active_session = auth_service.validate_session(raw_session, verify_remote=verify_remote)
-        st.session_state["auth_session"] = active_session
-        if verify_remote:
-            _mark_session_remotely_verified(active_session)
-        existing_sid = st.session_state.get("opaque_session_id")
-        if isinstance(existing_sid, str) and existing_sid:
-            get_opaque_session_store().put(existing_sid, active_session)
-    except (SessionExpiredError, AuthenticationError, AccountDisabledError) as exc:
-        _reset_user_session_data(clear_auth=True)
-        _emit_pending_cookie_action(cookie_controller)
-        st.session_state["auth_notice"] = str(exc)
+    active_session, _auth_event = _reconcile_auth_session(auth_service, cookie_controller)
+    if active_session is None:
         _render_hero_badges()
         _render_auth_screen(auth_service)
         return

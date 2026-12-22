@@ -619,6 +619,84 @@ class TestStreamlitAppUI(unittest.TestCase):
         self.assertTrue(mock_html.called)
         self.assertIn("scrollIntoView", str(mock_html.call_args.args[0]))
 
+    def test_cross_tab_logout_token_sync_and_network_error_preservation(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import app as app_mod
+        from src.services.auth_service import AuthenticationError, SessionExpiredError
+
+        session_v1 = _make_session("user-a", "alice@example.com")
+        session_v2 = AuthSession(
+            access_token="jwt-user-a-rotated-v2",
+            refresh_token="ref-user-a-rotated-v2",
+            expires_at=int(time.time()) + 3600,
+            user_id="user-a",
+            email="alice@example.com",
+            profile=session_v1.profile,
+        )
+        store = app_mod.get_opaque_session_store()
+        sid = store.create(session_v1)
+
+        # 1. Cross-tab token rotation sync: Tab 2 adopts v2 rotated by Tab 1
+        fake_state: dict = {"auth_session": session_v1, "opaque_session_id": sid}
+        store.put(sid, session_v2)
+        mock_auth = _mock_auth_service()
+        with (
+            patch.object(app_mod.st, "session_state", fake_state),
+            patch.object(app_mod.st, "warning"),
+        ):
+            active, evt = app_mod._reconcile_auth_session(mock_auth, None)
+        self.assertIsNotNone(active)
+        self.assertEqual(active.access_token, "jwt-user-a-rotated-v2")
+        self.assertEqual(evt, "TOKEN_REFRESHED")
+
+        # 2. Transient network failure (retryable=True) MUST preserve session (no auto-logout!)
+        mock_auth.validate_session.side_effect = AuthenticationError(
+            "Unable to validate authentication token (ConnectionError).",
+            retryable=True,
+        )
+        fake_state["auth_session_validated_at"] = 0.0
+        with (
+            patch.object(app_mod.st, "session_state", fake_state),
+            patch.object(app_mod.st, "warning") as mock_warn,
+        ):
+            active_net, evt_net = app_mod._reconcile_auth_session(mock_auth, None)
+        self.assertIsNotNone(active_net)
+        self.assertEqual(evt_net, "NETWORK_ERROR")
+        self.assertIn("auth_session", fake_state)
+        self.assertTrue(mock_warn.called)
+
+        # 3. Genuine expired/revoked refresh token clears session cleanly
+        mock_auth.validate_session.side_effect = SessionExpiredError("Refresh token revoked.")
+        with (
+            patch.object(app_mod.st, "session_state", fake_state),
+            patch.object(app_mod.st, "warning"),
+        ):
+            active_exp, evt_exp = app_mod._reconcile_auth_session(mock_auth, None)
+        self.assertIsNone(active_exp)
+        self.assertEqual(evt_exp, "SESSION_INVALID")
+        self.assertNotIn("auth_session", fake_state)
+
+        # 4. Cross-tab sign-out sync: Tab 1 deletes sid -> Tab 2 immediately logs out
+        sid2 = store.create(session_v1)
+        tab2_state: dict = {"auth_session": session_v1, "opaque_session_id": sid2}
+        store.delete(sid2)  # Tab 1 signed out
+        with (
+            patch.object(app_mod.st, "session_state", tab2_state),
+            patch.object(app_mod.st, "warning"),
+        ):
+            active_tab2, evt_tab2 = app_mod._reconcile_auth_session(_mock_auth_service(), None)
+        self.assertIsNone(active_tab2)
+        self.assertEqual(evt_tab2, "SIGNED_OUT")
+        self.assertNotIn("auth_session", tab2_state)
+
+        # 5. Per-handle refresh locks are distinct per session and cleaned up on delete
+        sid3 = store.create(session_v1)
+        lock_a = store.get_refresh_lock(sid3)
+        self.assertIs(lock_a, store.get_refresh_lock(sid3))
+        store.delete(sid3)
+        self.assertIsNot(lock_a, store.get_refresh_lock(sid3))
+        store.delete(sid3)
+
 
 if __name__ == "__main__":
     unittest.main()
