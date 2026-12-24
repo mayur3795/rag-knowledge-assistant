@@ -91,8 +91,16 @@ class TestObservability(unittest.TestCase):
         mock_emb.config.model_name = "sentence-transformers/all-MiniLM-L6-v2"
         mock_emb.config.cache_dir = Path(".")
 
+        fake_auth_cfg = MagicMock(
+            supabase_url="https://example.supabase.co",
+            anon_key="public-placeholder",
+            timeout_seconds=5.0,
+        )
         fake_resp = MagicMock(status_code=200)
-        with patch("requests.get", return_value=fake_resp):
+        with (
+            patch("src.observability.load_supabase_auth_config", return_value=fake_auth_cfg),
+            patch("requests.get", return_value=fake_resp),
+        ):
             report = collect_system_health(
                 llm_service=mock_llm,
                 embedding_service=mock_emb,
@@ -113,7 +121,10 @@ class TestObservability(unittest.TestCase):
             configured_model="qwen2.5:1.5b",
             model_installed=False,
         )
-        with patch("requests.get", side_effect=RuntimeError("network down")):
+        with (
+            patch("src.observability.load_supabase_auth_config", return_value=fake_auth_cfg),
+            patch("requests.get", side_effect=RuntimeError("network down")),
+        ):
             degraded = collect_system_health(
                 llm_service=mock_llm,
                 embedding_service=mock_emb,
