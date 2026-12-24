@@ -61,3 +61,7 @@ class RagResponse:
     llm_latency_ms: float = 0.0
     total_latency_ms: float = 0.0
     error_message: str | None = None
+    retrieval_mode: str = "vector"
+    graph_entities: list[str] = field(default_factory=list)
+    graph_paths: list[str] = field(default_factory=list)
+    fallback_used: bool = False

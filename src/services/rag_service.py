@@ -284,6 +284,7 @@ class RagService:
         similarity_threshold: float | None = None,
         document_id: str | None = None,
         verify_remote: bool = True,
+        retrieval_mode: str = "vector",
     ) -> RagResponse:
         """Execute the full authenticated RAG workflow from question to cited answer."""
         started = time.perf_counter()
@@ -347,6 +348,7 @@ class RagService:
                 similarity_threshold=similarity_threshold,
                 document_id=document_id,
                 verify_remote=False,
+                retrieval_mode=retrieval_mode,
             )
         except (
             AuthenticationError,
@@ -425,6 +427,10 @@ class RagService:
                 retrieval_latency_ms=retrieval_ms,
                 llm_latency_ms=0.0,
                 total_latency_ms=total_ms,
+                retrieval_mode=retrieval.retrieval_mode,
+                graph_entities=list(retrieval.graph_entities),
+                graph_paths=list(retrieval.graph_paths),
+                fallback_used=retrieval.fallback_used,
             )
 
         context_xml, source_map, chunk_injection_detected = self._prepare_context(
@@ -445,8 +451,22 @@ class RagService:
                 total_latency_ms=total_ms,
             )
 
+        graph_note = ""
+        if retrieval.graph_paths:
+            safe_paths: list[str] = []
+            for p_text in retrieval.graph_paths[:6]:
+                cleaned_path, _ = sanitize_untrusted_chunk(p_text)
+                if cleaned_path.strip():
+                    safe_paths.append(f"- {html.escape(cleaned_path.strip(), quote=False)}")
+            if safe_paths:
+                graph_note = (
+                    "\n\n<graph_relationships>\n"
+                    + "\n".join(safe_paths)
+                    + "\n</graph_relationships>"
+                )
+
         user_prompt = (
-            f"{context_xml}\n\n"
+            f"{context_xml}{graph_note}\n\n"
             f"<user_question>\n{cleaned_query}\n</user_question>\n\n"
             "Answer the user question using ONLY the facts in <retrieved_documents>. "
             "Format the response cleanly in Markdown (lead with a brief direct answer with **bold** key values, "
@@ -568,4 +588,8 @@ class RagService:
             retrieval_latency_ms=retrieval_ms,
             llm_latency_ms=llm_ms,
             total_latency_ms=total_ms,
+            retrieval_mode=retrieval.retrieval_mode,
+            graph_entities=list(retrieval.graph_entities),
+            graph_paths=list(retrieval.graph_paths),
+            fallback_used=retrieval.fallback_used,
         )

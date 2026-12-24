@@ -72,3 +72,4 @@ class IngestionResult:
     duration_seconds: float
     error_message: str | None = None
     is_duplicate: bool = False
+    graph_status: str | None = None

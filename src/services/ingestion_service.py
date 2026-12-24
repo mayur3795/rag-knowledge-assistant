@@ -45,6 +45,8 @@ class IngestionService:
         chunking_config: ChunkingConfig | None = None,
         max_file_size_bytes: int | None = None,
         resource_limits: ResourceLimitsConfig | None = None,
+        graph_ingestion_service: object | None = None,
+        graph_deletion_service: object | None = None,
     ) -> None:
         self.resource_limits = resource_limits or load_resource_limits_config(load_env=False)
         self.embedding_service = embedding_service or EmbeddingService()
@@ -64,6 +66,8 @@ class IngestionService:
             self.max_file_size_bytes,
             self.resource_limits.max_txt_size_bytes,
         )
+        self._graph_ingestion_service = graph_ingestion_service
+        self._graph_deletion_service = graph_deletion_service
 
     def _validate_session(
         self,
@@ -120,7 +124,21 @@ class IngestionService:
     ) -> bool:
         """Delete a document only if owned by the authenticated user."""
         valid_session = self._validate_session(auth_session, verify_remote=verify_remote)
-        return self.repository.delete_document(valid_session, document_id)
+        deleted = self.repository.delete_document(valid_session, document_id)
+        if deleted and self._graph_deletion_service is not None:
+            try:
+                self._graph_deletion_service.delete_document(  # type: ignore[attr-defined]
+                    user_id=valid_session.user_id,
+                    document_id=document_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Derived Neo4j cleanup failed after PG delete [user_id=%s doc_id=%s type=%s].",
+                    valid_session.user_id,
+                    document_id,
+                    type(exc).__name__,
+                )
+        return deleted
 
     def ingest_document(
         self,
@@ -232,11 +250,31 @@ class IngestionService:
             persistence_ms = round((time.perf_counter() - t_db) * 1000.0, 2)
             METRICS.record_timing("persistence", persistence_ms)
 
+            graph_status: str | None = None
+            if self._graph_ingestion_service is not None:
+                try:
+                    g_summary = self._graph_ingestion_service.index_document_chunks(  # type: ignore[attr-defined]
+                        user_id=valid_session.user_id,
+                        document_id=saved.id,
+                        file_name=saved.file_name,
+                        chunks=chunks,
+                        document_status="completed",
+                    )
+                    graph_status = getattr(g_summary, "status", None)
+                except Exception as exc:  # noqa: BLE001
+                    graph_status = "failed"
+                    logger.warning(
+                        "Derived graph indexing failed [cid=%s doc_id=%s type=%s]; PG ingestion preserved.",
+                        cid,
+                        saved.id,
+                        type(exc).__name__,
+                    )
+
             elapsed = round(time.perf_counter() - started, 3)
             METRICS.record_timing("upload_total", elapsed * 1000.0)
             logger.info(
                 "Ingested document [cid=%s op=ingest_document user_id=%s doc_id=%s pages=%d chunks=%d "
-                "extract_ms=%.1f chunk_ms=%.1f embed_ms=%.1f db_ms=%.1f total_ms=%.1f].",
+                "extract_ms=%.1f chunk_ms=%.1f embed_ms=%.1f db_ms=%.1f graph=%s total_ms=%.1f].",
                 cid,
                 valid_session.user_id,
                 saved.id,
@@ -246,6 +284,7 @@ class IngestionService:
                 chunking_ms,
                 embedding_ms,
                 persistence_ms,
+                graph_status or "disabled",
                 elapsed * 1000.0,
             )
             return IngestionResult(
@@ -259,6 +298,7 @@ class IngestionService:
                 status="completed",
                 duration_seconds=elapsed,
                 is_duplicate=False,
+                graph_status=graph_status,
             )
 
         except (AuthenticationError, AuthorizationError):
