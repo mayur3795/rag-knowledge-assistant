@@ -1,0 +1,17 @@
+#!/bin/sh
+# Local pre-push security guard for Mini Knowledge AI.
+# Blocks pushes containing .bat/.cmd/.ps1 droppers, malicious .vscode/tasks.json,
+# injected helpers/* loaders, tracked .env files, or leaked API/PAT tokens.
+
+set -e
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PY=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+else
+  PY="python"
+fi
+
+echo "[pre-push] Running local security guard..."
+"$PY" scripts/security_guard.py --check
