@@ -1,0 +1,30 @@
+#!/bin/sh
+# Tracked local pre-commit security hook (activated via `git config core.hooksPath .githooks`).
+# 1. Blocks direct commits to protected branches (main, master) — use a feature branch + PR.
+# 2. Automatically removes dangerous staged droppers (.bat/.cmd/.vbs/.ps1/.exe/.scr/.pif/.dll)
+#    and blocks commits containing obfuscated payloads, suspicious shell calls, or secrets.
+
+set -e
+
+BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+case "$BRANCH" in
+  main|master)
+    if [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+      echo "[pre-commit] BLOCKED: Direct commits to '$BRANCH' are disallowed." >&2
+      echo "[pre-commit] Create a feature branch (git checkout -b feature/<name>) and open a PR instead." >&2
+      echo "[pre-commit] (Override only for emergency recovery with ALLOW_MAIN_COMMIT=1.)" >&2
+      exit 1
+    fi
+    ;;
+esac
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PY=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+else
+  PY="python"
+fi
+
+echo "[pre-commit] Running security guard cleanup & staged scan..."
+"$PY" scripts/security_guard.py --clean-staged

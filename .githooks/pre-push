@@ -1,9 +1,27 @@
 #!/bin/sh
-# Local pre-push security guard for Mini Knowledge AI.
-# Blocks pushes containing .bat/.cmd/.ps1 droppers, malicious .vscode/tasks.json,
-# injected helpers/* loaders, tracked .env files, or leaked API/PAT tokens.
+# Tracked local pre-push security hook (activated via `git config core.hooksPath .githooks`).
+# 1. Blocks non-fast-forward / force pushes to protected branches (main, master, develop).
+# 2. Runs the full repository malware, obfuscation, force-push script, and secret scan.
 
 set -e
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_sha" != "$ZERO_SHA" ] && [ "$local_sha" != "$ZERO_SHA" ]; then
+    case "$remote_ref" in
+      refs/heads/main|refs/heads/master|refs/heads/develop)
+        if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+          echo "[pre-push] BLOCKED: Force / non-fast-forward push to $remote_ref is disallowed." >&2
+          echo "[pre-push] Set ALLOW_FORCE_PUSH_RECOVERY=1 only for deliberate malware recovery." >&2
+          if [ "${ALLOW_FORCE_PUSH_RECOVERY:-0}" != "1" ]; then
+            exit 1
+          fi
+        fi
+        ;;
+    esac
+  fi
+done
 
 if [ -x ".venv/Scripts/python.exe" ]; then
   PY=".venv/Scripts/python.exe"
@@ -13,5 +31,5 @@ else
   PY="python"
 fi
 
-echo "[pre-push] Running local security guard..."
+echo "[pre-push] Running full security guard check..."
 "$PY" scripts/security_guard.py --check

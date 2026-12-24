@@ -1,0 +1,53 @@
+name: PR Security & Verification Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main, master]
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  security-and-verify:
+    name: Malware, Secret & Test Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Block dangerous extensions & malware paths in PR diff
+        if: github.event_name == 'pull_request'
+        run: |
+          CHANGED="$(git diff --name-only origin/${{ github.base_ref }}...HEAD || true)"
+          echo "Changed files:"
+          echo "$CHANGED"
+          BAD="$(echo "$CHANGED" | grep -iE '(\.(bat|cmd|vbs|vbe|ps1|psm1|exe|scr|pif|dll|msi|com|wsf|hta|jse)$|^\.vscode/(tasks\.json|eslint|spellright\.dict)|^helpers/|^\.env$|^\.env\.local$|^\.streamlit/secrets\.toml$)' || true)"
+          if [ -n "$BAD" ]; then
+            echo "::error::Blocked dangerous/malware/secret file(s) detected in PR diff:"
+            echo "$BAD"
+            exit 1
+          fi
+
+      - name: Run automated malware, obfuscation, force-push & secret scan
+        run: python scripts/security_guard.py --check
+
+      - name: Verify Python syntax (compileall)
+        run: python -m compileall -q app.py src scripts tests
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run automated unittest suite
+        run: python -m unittest discover -s tests -p "test_*.py"

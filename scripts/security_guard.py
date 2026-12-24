@@ -1,16 +1,11 @@
-"""Local pre-push security guard for Mini Knowledge AI (pure stdlib, zero dependencies).
+"""Automated malware, dropper, obfuscation, force-push, and secret scanner (pure stdlib).
 
-Checks tracked files, staged files, and outgoing commits for:
-- Dropper/script extensions (.bat, .cmd, .ps1, .vbs, .sh, .exe, .dll, etc.)
-- Malicious VS Code auto-run configs (.vscode/tasks.json with `folderOpen`)
-- Known injected `helpers/` loader modules and `import helpers.*` statements
-- Tracked secret files (.env, secrets.toml, *.pem, *.key)
-- Tampered .gitignore missing the `.env` protection rule
-- High-confidence leaked credentials (GitHub PAT, Groq, Gemini, OpenAI, JWT)
-
-Usage:
-  python scripts/security_guard.py --check
-  python scripts/security_guard.py --clean
+Modes:
+  python scripts/security_guard.py --audit-all       # Full recursive repo audit (Phase 1 style)
+  python scripts/security_guard.py --check           # Strict check on tracked/staged files (CI & pre-push)
+  python scripts/security_guard.py --check --staged  # Strict check on staged files (pre-commit)
+  python scripts/security_guard.py --clean           # Safely remove dangerous/malware artifacts
+  python scripts/security_guard.py --clean-staged    # Pre-commit auto-remove dangerous staged files & check
 """
 
 from __future__ import annotations
@@ -19,10 +14,13 @@ import argparse
 import json
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+SKIP_DIRS: frozenset[str] = frozenset(
+    {".venv", "venv", ".cache", "__pycache__", "node_modules", "vendor", "build", "dist"}
+)
 
 BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -35,24 +33,21 @@ BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
         ".wsf",
         ".hta",
         ".jse",
-        ".sh",
-        ".bash",
-        ".zsh",
         ".exe",
         ".dll",
         ".scr",
+        ".pif",
         ".com",
         ".msi",
         ".sys",
+        ".sh",
+        ".bash",
+        ".zsh",
     }
 )
 
 BLOCKED_SECRET_FILENAMES: frozenset[str] = frozenset(
-    {
-        ".env",
-        ".env.local",
-        ".streamlit/secrets.toml",
-    }
+    {".env", ".env.local", ".streamlit/secrets.toml"}
 )
 
 SUSPICIOUS_VSCODE_FILES: frozenset[str] = frozenset(
@@ -65,15 +60,62 @@ SUSPICIOUS_VSCODE_FILES: frozenset[str] = frozenset(
     }
 )
 
-INJECTED_IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+helpers(?:\.[A-Za-z0-9_]+)?\b.*$", re.MULTILINE)
-SECRET_TOKEN_RE = re.compile(
-    r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|"
-    r"AIza[A-Za-z0-9_-]{30,}|sk-[A-Za-z0-9]{32,}|"
-    r"service_role[\"']?\s*[:=]\s*[\"']?eyJ[A-Za-z0-9_-]{15,})"
+INJECTED_IMPORT_RE = re.compile(
+    r"^\s*(?:import|from)\s+helpers(?:\.[A-Za-z0-9_]+)?\b.*$",
+    re.MULTILINE,
+)
+
+LINE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "obfuscated_payload",
+        re.compile(
+            r"(eval\s*\(\s*atob\s*\(|new\s+Function\s*\(|"
+            r"(?:exec|eval)\s*\([^)]*(?:base64\.b64decode|codecs\.decode|zlib\.decompress)|"
+            r"Buffer\.from\s*\([^)]*base64)"
+        ),
+        "Obfuscated or dynamically executed encoded payload.",
+    ),
+    (
+        "heavy_hex_escape",
+        re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}"),
+        "Long hex-escaped string sequence.",
+    ),
+    (
+        "suspicious_shell_exec",
+        re.compile(
+            r"(\bos\.system\s*\(|curl\s+[^|\n]*\|\s*(?:sh|bash)|"
+            r"powershell(?:\.exe)?\s+-(?:enc|encodedcommand|nop|w\s+hidden)|"
+            r"reverse.?shell|\bxmrig\b|stratum\+tcp)"
+        ),
+        "Unauthorized shell/downloader/miner execution pattern.",
+    ),
+    (
+        "injected_import",
+        re.compile(r"^\s*(?:import|from)\s+helpers(?:\.[A-Za-z0-9_]+)?\b"),
+        "Known injected `helpers.*` malware loader import.",
+    ),
+    (
+        "force_push_script",
+        re.compile(r"git\s+push\s+(?:--force(?!-with-lease)|-f\b)"),
+        "Destructive `git push --force` / `-f` command.",
+    ),
+    (
+        "secret_token",
+        re.compile(
+            r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|"
+            r"AIza[A-Za-z0-9_-]{30,}|sk-[A-Za-z0-9]{32,}|"
+            r"service_role[\"']?\s*[:=]\s*[\"']?eyJ[A-Za-z0-9_-]{15,})"
+        ),
+        "Hardcoded credential / API token pattern (redacted).",
+    ),
 )
 
 SCAN_TEXT_SUFFIXES: frozenset[str] = frozenset(
-    {".py", ".md", ".yml", ".yaml", ".toml", ".txt", ".json", ".example"}
+    {".py", ".js", ".ts", ".tsx", ".md", ".yml", ".yaml", ".toml", ".txt", ".json", ".example"}
+)
+
+EXEMPT_SELF_PATHS: frozenset[str] = frozenset(
+    {"scripts/security_guard.py", "tests/test_security_guard.py"}
 )
 
 
@@ -94,107 +136,205 @@ def _is_malicious_tasks_json(path: Path) -> bool:
     if not path.is_file():
         return False
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        return "folderopen" in text.lower() or "eslint-check" in text.lower()
+        text = path.read_text(encoding="utf-8", errors="ignore").lower()
+        return "folderopen" in text or "eslint-check" in text
     except OSError:
         return False
 
 
-def scan_repo(repo_root: Path = ROOT, *, include_git_index: bool = True) -> list[dict[str, str]]:
-    """Return structured security findings without ever printing secret token values."""
-    findings: list[dict[str, str]] = []
-
-    rel_paths: set[str] = set()
-    if include_git_index:
+def _collect_paths(repo_root: Path, *, mode: str) -> list[str]:
+    paths: set[str] = set()
+    if mode == "audit_all":
+        for p in repo_root.rglob("*"):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(repo_root).parts
+            if any(part in SKIP_DIRS for part in rel_parts):
+                continue
+            if rel_parts and rel_parts[0] == ".git":
+                continue
+            paths.add(p.relative_to(repo_root).as_posix())
+    elif mode == "staged":
+        for line in _git(repo_root, "diff", "--cached", "--name-only", "--diff-filter=ACMR").splitlines():
+            clean = line.strip().replace("\\", "/")
+            if clean:
+                paths.add(clean)
+    else:  # tracked + staged
         for line in _git(repo_root, "ls-files").splitlines():
             clean = line.strip().replace("\\", "/")
             if clean:
-                rel_paths.add(clean)
-        for line in _git(repo_root, "diff", "--cached", "--name-only").splitlines():
+                paths.add(clean)
+        for line in _git(repo_root, "diff", "--cached", "--name-only", "--diff-filter=ACMR").splitlines():
             clean = line.strip().replace("\\", "/")
             if clean:
-                rel_paths.add(clean)
-    else:
-        for p in repo_root.rglob("*"):
-            if p.is_file() and ".git" not in p.parts and ".venv" not in p.parts:
-                rel_paths.add(p.relative_to(repo_root).as_posix())
+                paths.add(clean)
+    return sorted(paths)
 
-    # 1. Check .gitignore still protects .env
+
+def scan_repo(
+    repo_root: Path = ROOT,
+    *,
+    include_git_index: bool = True,
+    mode: str | None = None,
+) -> list[dict[str, object]]:
+    """Return structured findings with exact path, line number, type, and redacted match."""
+    resolved_mode = mode if mode is not None else ("tracked" if include_git_index else "audit_all")
+    findings: list[dict[str, object]] = []
+
+    # Check custom non-sample hooks inside .git/hooks during full audit
+    if resolved_mode == "audit_all":
+        hooks_dir = repo_root / ".git" / "hooks"
+        if hooks_dir.is_dir():
+            for hp in sorted(hooks_dir.iterdir()):
+                if hp.is_file() and not hp.name.endswith(".sample"):
+                    findings.append(
+                        {
+                            "severity": "WARNING",
+                            "kind": "custom_git_hook",
+                            "path": hp.relative_to(repo_root).as_posix(),
+                            "line": 0,
+                            "match": hp.name,
+                            "detail": "Custom non-sample hook inside .git/hooks/.",
+                        }
+                    )
+
+    # Check .gitignore protects .env
     gi = repo_root / ".gitignore"
-    if gi.is_file():
+    if resolved_mode != "staged" and gi.is_file():
         gi_lines = {line.strip() for line in gi.read_text(encoding="utf-8", errors="ignore").splitlines()}
         if ".env" not in gi_lines:
             findings.append(
-                {"severity": "CRITICAL", "kind": "tampered_gitignore", "path": ".gitignore", "detail": "Missing `.env` ignore rule."}
+                {
+                    "severity": "CRITICAL",
+                    "kind": "tampered_gitignore",
+                    "path": ".gitignore",
+                    "line": 0,
+                    "match": "<missing .env>",
+                    "detail": "Missing `.env` ignore rule.",
+                }
             )
 
-    # 2. Inspect every tracked/staged file
-    for rel in sorted(rel_paths):
+    # Check suspicious Python lifecycle hooks (setup.py)
+    setup_py = repo_root / "setup.py"
+    if setup_py.is_file():
+        stxt = setup_py.read_text(encoding="utf-8", errors="ignore")
+        if "cmdclass" in stxt and ("os.system" in stxt or "subprocess" in stxt):
+            findings.append(
+                {
+                    "severity": "CRITICAL",
+                    "kind": "suspicious_lifecycle",
+                    "path": "setup.py",
+                    "line": 1,
+                    "match": "cmdclass + shell exec",
+                    "detail": "Suspicious install lifecycle hook.",
+                }
+            )
+
+    for rel in _collect_paths(repo_root, mode=resolved_mode):
+        if rel in EXEMPT_SELF_PATHS:
+            continue
+        # Never read or expose local .env contents in audit_all; only flag if tracked/staged!
+        if rel == ".env" and resolved_mode == "audit_all":
+            continue
+
         full = repo_root / rel
         low = rel.lower()
         ext = Path(rel).suffix.lower()
 
-        if rel == "scripts/security_guard.py" or rel == "tests/test_security_guard.py":
-            continue
-
         if low in BLOCKED_SECRET_FILENAMES or ext in {".pem", ".key", ".p12", ".pfx"}:
             findings.append(
-                {"severity": "CRITICAL", "kind": "tracked_secret_file", "path": rel, "detail": "Secret file must never be committed."}
+                {
+                    "severity": "CRITICAL",
+                    "kind": "tracked_secret_file",
+                    "path": rel,
+                    "line": 0,
+                    "match": rel,
+                    "detail": "Secret file must never be committed.",
+                }
             )
             continue
 
         if ext in BLOCKED_EXTENSIONS:
             findings.append(
-                {"severity": "CRITICAL", "kind": "blocked_extension", "path": rel, "detail": f"Blocked script/binary extension `{ext}`."}
+                {
+                    "severity": "CRITICAL",
+                    "kind": "blocked_extension",
+                    "path": rel,
+                    "line": 0,
+                    "match": ext,
+                    "detail": f"Blocked script/executable extension `{ext}`.",
+                }
             )
 
         if low in SUSPICIOUS_VSCODE_FILES:
-            if low.endswith("tasks.json") and not _is_malicious_tasks_json(full):
-                pass
-            else:
+            if not (low.endswith("tasks.json") and not _is_malicious_tasks_json(full)):
                 findings.append(
-                    {"severity": "CRITICAL", "kind": "malware_vscode", "path": rel, "detail": "Suspicious VS Code auto-run artifact."}
+                    {
+                        "severity": "CRITICAL",
+                        "kind": "malware_vscode",
+                        "path": rel,
+                        "line": 0,
+                        "match": rel,
+                        "detail": "Suspicious VS Code auto-run artifact.",
+                    }
                 )
 
         if low.startswith("helpers/"):
             findings.append(
-                {"severity": "CRITICAL", "kind": "malware_helpers", "path": rel, "detail": "Known injected `helpers/` payload path."}
+                {
+                    "severity": "CRITICAL",
+                    "kind": "malware_helpers",
+                    "path": rel,
+                    "line": 0,
+                    "match": rel,
+                    "detail": "Known injected `helpers/` payload path.",
+                }
             )
 
         if not full.is_file():
             continue
 
-        if ext == ".py":
-            text = full.read_text(encoding="utf-8", errors="ignore")
-            if INJECTED_IMPORT_RE.search(text):
-                findings.append(
-                    {"severity": "CRITICAL", "kind": "injected_import", "path": rel, "detail": "Contains injected `helpers.*` import."}
-                )
-
-        if ext in SCAN_TEXT_SUFFIXES:
-            text = full.read_text(encoding="utf-8", errors="ignore")
-            match = SECRET_TOKEN_RE.search(text)
-            if match:
-                prefix = match.group(0)[:6]
-                findings.append(
-                    {"severity": "CRITICAL", "kind": "secret_token", "path": rel, "detail": f"Detected credential pattern starting with `{prefix}...` (redacted)."}
-                )
+        # Scan source/config/workflow files line-by-line (skip prose docs for force-push warnings)
+        is_doc = ext == ".md"
+        if ext in SCAN_TEXT_SUFFIXES or full.name in {"pre-push", "pre-commit"}:
+            try:
+                lines = full.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            for line_no, line in enumerate(lines, start=1):
+                for kind, pattern, detail in LINE_PATTERNS:
+                    if kind in {"force_push_script", "suspicious_shell_exec"} and is_doc:
+                        continue
+                    match = pattern.search(line)
+                    if match:
+                        snippet = match.group(0)[:80]
+                        if kind == "secret_token":
+                            snippet = snippet[:6] + "...[REDACTED]"
+                        findings.append(
+                            {
+                                "severity": "CRITICAL",
+                                "kind": kind,
+                                "path": rel,
+                                "line": line_no,
+                                "match": snippet,
+                                "detail": detail,
+                            }
+                        )
 
     return findings
 
 
-def clean_malware(repo_root: Path = ROOT, findings: list[dict[str, str]] | None = None) -> list[str]:
-    """Safely remove ONLY high-confidence malware artifacts and injected `helpers.*` imports.
+def clean_malware(repo_root: Path = ROOT, findings: list[dict[str, object]] | None = None) -> list[str]:
+    """Safely remove dangerous extensions, malware artifacts, and injected `helpers.*` imports.
 
-    Never deletes `.env` from disk, never alters normal application logic, and never
-    rewrites secret tokens automatically.
+    Never deletes `.env` from disk and never alters legitimate application logic.
     """
     active = findings if findings is not None else scan_repo(repo_root)
     actions: list[str] = []
 
     for item in active:
-        kind = item["kind"]
-        rel = item["path"]
+        kind = str(item["kind"])
+        rel = str(item["path"])
         target = repo_root / rel
 
         if kind in {"blocked_extension", "malware_vscode", "malware_helpers"}:
@@ -209,11 +349,11 @@ def clean_malware(repo_root: Path = ROOT, findings: list[dict[str, str]] | None 
             if cleaned != original:
                 target.write_text(cleaned, encoding="utf-8")
                 actions.append(f"Stripped injected helpers import: {rel}")
+                _git(repo_root, "add", "--", rel)
         elif kind == "tracked_secret_file":
             _git(repo_root, "rm", "--cached", "--ignore-unmatch", "--", rel)
-            actions.append(f"Untracked secret file (kept locally on disk): {rel}")
+            actions.append(f"Untracked secret file (kept on disk): {rel}")
 
-    # Clean empty helpers/ directory if present
     helpers_dir = repo_root / "helpers"
     if helpers_dir.is_dir() and not any(helpers_dir.iterdir()):
         helpers_dir.rmdir()
@@ -223,31 +363,41 @@ def clean_malware(repo_root: Path = ROOT, findings: list[dict[str, str]] | None 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Pre-push malware & secret guard.")
+    parser = argparse.ArgumentParser(description="Automated malware, dropper & secret scanner.")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--check", action="store_true", help="Scan and exit non-zero on findings (default).")
-    group.add_argument("--clean", action="store_true", help="Safely remove known malware artifacts and re-check.")
-    parser.add_argument("--json", action="store_true", help="Output JSON report.")
+    group.add_argument("--audit-all", action="store_true", help="Full recursive repo audit.")
+    group.add_argument("--check", action="store_true", help="Strict check on tracked/staged files.")
+    group.add_argument("--clean", action="store_true", help="Clean malware artifacts & re-check.")
+    group.add_argument("--clean-staged", action="store_true", help="Pre-commit cleanup & strict staged scan.")
+    parser.add_argument("--staged", action="store_true", help="Limit --check to staged files.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args()
 
-    findings = scan_repo(ROOT)
+    if args.audit_all:
+        mode = "audit_all"
+    elif args.clean_staged or args.staged:
+        mode = "staged"
+    else:
+        mode = "tracked"
+
+    findings = scan_repo(ROOT, mode=mode)
     actions: list[str] = []
-    if args.clean and findings:
+    if (args.clean or args.clean_staged) and findings:
         actions = clean_malware(ROOT, findings)
-        findings = scan_repo(ROOT)
+        findings = scan_repo(ROOT, mode=mode)
 
     if args.json:
-        print(json.dumps({"ok": len(findings) == 0, "actions": actions, "findings": findings}, indent=2))
+        print(json.dumps({"ok": len(findings) == 0, "mode": mode, "actions": actions, "findings": findings}, indent=2))
     else:
         for act in actions:
             print(f"[CLEANED] {act}")
         if findings:
-            print(f"[SECURITY GUARD BLOCKED] Found {len(findings)} suspicious item(s):")
+            print(f"[SECURITY GUARD BLOCKED] Found {len(findings)} item(s) ({mode}):")
             for item in findings:
-                print(f"  - [{item['severity']}] {item['kind']}: {item['path']} — {item['detail']}")
-            print("Run `python scripts/security_guard.py --clean` to remove known malware artifacts safely.")
+                loc = f"{item['path']}:{item['line']}" if int(item["line"]) > 0 else str(item["path"])
+                print(f"  - [{item['severity']}] {item['kind']} | {loc} | {item['match']} — {item['detail']}")
         else:
-            print("[SECURITY GUARD OK] 0 malware, dropper, or secret issues found.")
+            print(f"[SECURITY GUARD OK] 0 malware, dropper, or secret issues found ({mode}).")
 
     return 0 if not findings else 1
 

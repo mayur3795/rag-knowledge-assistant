@@ -1,4 +1,4 @@
-"""Unit tests for the local pre-push security guard (malware & secret blocker)."""
+"""Unit tests for the automated malware, obfuscation, force-push, and secret scanner."""
 
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ class TestSecurityGuard(unittest.TestCase):
             root = Path(tmp)
             (root / ".gitignore").write_text(".env\n.venv/\n", encoding="utf-8")
             (root / "app.py").write_text("import os\nprint('hello')\n", encoding="utf-8")
-            findings = scan_repo(root, include_git_index=False)
-            self.assertEqual(findings, [])
+            self.assertEqual(scan_repo(root, include_git_index=False), [])
 
     def test_detects_and_safely_cleans_known_malware_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".gitignore").write_text(".env\n", encoding="utf-8")
-            (root / "dropper.bat").write_text("@echo off\necho bad\n", encoding="utf-8")
+            for name in ("dropper.bat", "bad.scr", "bad.pif", "bad.dll"):
+                (root / name).write_text("x", encoding="utf-8")
             vscode_dir = root / ".vscode"
             vscode_dir.mkdir()
             (vscode_dir / "tasks.json").write_text('{"runOptions":{"runOn":"folderOpen"}}', encoding="utf-8")
@@ -36,15 +36,16 @@ class TestSecurityGuard(unittest.TestCase):
             )
 
             findings = scan_repo(root, include_git_index=False)
-            kinds = {f["kind"] for f in findings}
+            kinds = {str(f["kind"]) for f in findings}
             self.assertIn("blocked_extension", kinds)
             self.assertIn("malware_vscode", kinds)
             self.assertIn("malware_helpers", kinds)
             self.assertIn("injected_import", kinds)
 
             actions = clean_malware(root, findings)
-            self.assertTrue(len(actions) >= 4)
-            self.assertFalse((root / "dropper.bat").exists())
+            self.assertTrue(len(actions) >= 7)
+            for name in ("dropper.bat", "bad.scr", "bad.pif", "bad.dll"):
+                self.assertFalse((root / name).exists())
             self.assertFalse((vscode_dir / "tasks.json").exists())
             self.assertFalse((helpers_dir / "date_helper.py").exists())
             cleaned_app = app_file.read_text(encoding="utf-8")
@@ -53,18 +54,28 @@ class TestSecurityGuard(unittest.TestCase):
             self.assertIn("print('ok')", cleaned_app)
             self.assertEqual(scan_repo(root, include_git_index=False), [])
 
-    def test_detects_tampered_gitignore_and_redacts_secret_token(self) -> None:
+    def test_detects_obfuscation_shell_exec_force_push_and_redacts_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
             fake_pat = "ghp_" + "A" * 28
-            (root / "config.py").write_text(f"TOKEN = '{fake_pat}'\n", encoding="utf-8")
+            (root / "evil.py").write_text(
+                "exec(base64.b64decode('YWJj'))\n"
+                "os.system('whoami')\n"
+                "hex_s = '\\x41\\x42\\x43\\x44\\x45\\x46\\x47\\x48'\n"
+                "cmd = 'git push --force origin main'\n"
+                f"TOKEN = '{fake_pat}'\n",
+                encoding="utf-8",
+            )
             findings = scan_repo(root, include_git_index=False)
-            kinds = {f["kind"] for f in findings}
+            kinds = {str(f["kind"]) for f in findings}
             self.assertIn("tampered_gitignore", kinds)
+            self.assertIn("obfuscated_payload", kinds)
+            self.assertIn("suspicious_shell_exec", kinds)
+            self.assertIn("heavy_hex_escape", kinds)
+            self.assertIn("force_push_script", kinds)
             self.assertIn("secret_token", kinds)
-            rendered = str(findings)
-            self.assertNotIn(fake_pat, rendered)
+            self.assertNotIn(fake_pat, str(findings))
 
 
 if __name__ == "__main__":
